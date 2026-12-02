@@ -790,7 +790,7 @@ eq('and it is counted', twiceValue.value.entries[0].count, 2);
 ok('tools.js still writes the filed-proposal receipt this line reads',
   toolsSource.includes('`已提提案（未写入文件）：${result.name} 的补丁已进审查队列 id=${result.id}'));
 ok('tools.js reprints the candidate sentence instead of the bare reason',
-  toolsSource.includes('return `未写入：${why}`'));
+  toolsSource.includes('return `未写入：${result.message}`'));
 ok('and the producer owns the candidate wording',
   readFileSync(join(HERE, '..', 'lib', 'review.js'), 'utf8').includes('（candidate for ${skill} — adopt to collect）'));
 

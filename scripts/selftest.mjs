@@ -1913,6 +1913,131 @@ start('targeting — the model can name any adopted skill, and hears what happen
   eq('the file is byte-identical after the refusal', readFileSync(adoptedForConsolidate, 'utf8'), beforeConsolidate);
   const builtinOnly = String(await call(tools.learn, { action: 'consolidate', umbrella: 'tool-recovery', dryRun: true }));
   check('a built-in umbrella still consolidates', /合并预览/.test(builtinOnly), builtinOnly);
+
+  // --- names that Object.prototype already owns ---------------------------
+  //
+  // `constructor` and `prototype` are LEGAL skill names under the host grammar,
+  // and `UMBRELLAS['constructor']` is the `Object` constructor — TRUTHY. A
+  // truthiness test therefore classified a user's `constructor` skill as a
+  // built-in umbrella, which was two defects from one unguarded lookup:
+  //
+  //   note        → the built-in branch reached `ensureUmbrella`, which read
+  //                 `spec.title` off a function and threw a TypeError instead of
+  //                 answering (so even "unknown names are refused" was a crash);
+  //   consolidate → the new guard was BYPASSED and the file was rewritten,
+  //                 deleting a rule line from a user-authored skill.
+  //
+  // The fixtures carry DUPLICATES on purpose: with no duplicate there is nothing
+  // to merge, so a byte-identical assertion would stay green even with the guard
+  // deleted — it would prove nothing about the destructive consequence.
+  const protoHome = makeHome('targeting-proto');
+  const protoWorld = makeWorld(protoHome);
+  const DUP = '先用 `pnpm run typecheck` 再构建，别直接跑 build。';
+  const putRules = (rootHome, name, rules) => {
+    const dir = join(rootHome, 'skills', name);
+    mkdirSync(dir, { recursive: true });
+    const text = [
+      '---',
+      `name: ${name}`,
+      'description: 原型键名字的测试技能（带两条近似规则）',
+      'metadata:',
+      '  source: manual',
+      '---',
+      '',
+      `# ${name}`,
+      '',
+      '## 规则',
+      '',
+      ...rules.map((rule, index) => `- ${rule} <!-- r:p00000${index + 1} -->`),
+      '',
+      '## 备注',
+      '',
+      '这一段不是规则。',
+      '',
+    ].join('\n');
+    writeFileSync(join(dir, 'SKILL.md'), text, 'utf8');
+    return join(dir, 'SKILL.md');
+  };
+  const constructorFile = putRules(protoHome, 'constructor', [DUP, DUP]);
+  putRules(protoHome, 'prototype', [DUP]);
+  // The ONLY way an adopted record can exist for this name: the sidecar is JSON,
+  // and `JSON.parse` gives `constructor` an own property. `managed.setAdopted`
+  // refuses prototype-shaped keys outright, so this state arrives from a
+  // hand-written or older sidecar — exactly where a crash would be silent.
+  writeFileSync(
+    protoWorld.managed.file,
+    `${JSON.stringify({ version: 1, owner: 'dsh-learn', skills: { constructor: { owner: null, adopted: true, adoptedAt: '2026-01-01T00:00:00.000Z' } } }, null, 2)}\n`,
+    'utf8',
+  );
+
+  // The fixture is genuinely in danger: the rules really do merge.
+  const dangerous = protoWorld.review.consolidate({ umbrella: 'constructor', dryRun: true });
+  const dangerEntry = dangerous.report.find((entry) => entry.umbrella === 'constructor') || {};
+  check(
+    'the prototype fixture really has a mergeable duplicate, so the guard has something to prevent',
+    Array.isArray(dangerEntry.merges) && dangerEntry.merges.length >= 1,
+    JSON.stringify(dangerEntry),
+  );
+  const constructorBytes = readFileSync(constructorFile);
+  const protoConsolidate = String(await call(protoWorld.tools.learn, { action: 'consolidate', umbrella: 'constructor', dryRun: false }));
+  check('consolidate refuses the legal name `constructor`', /consolidate 只处理四个内置伞形技能/.test(protoConsolidate), protoConsolidate);
+  check('and the file is byte-identical — no rule line was merged away', readFileSync(constructorFile).equals(constructorBytes));
+  eq('both rules are still readable', protoWorld.skills.readRules('constructor').length, 2);
+
+  const constructorNote = String(
+    await call(protoWorld.tools.learn, { action: 'note', statement: RULE, kind: 'technique', umbrella: 'constructor', session: 's-proto' }),
+  );
+  check('naming `constructor` answers instead of throwing', constructorNote.length > 0, constructorNote);
+  check('and it is treated as a normal ADOPTED user skill: a proposal, not an umbrella write', /已提提案（未写入文件）：constructor/.test(constructorNote), constructorNote);
+  check('nothing was written to the constructor skill', readFileSync(constructorFile).equals(constructorBytes));
+  check(
+    'the queue holds the proposal under its real name',
+    protoWorld.proposals.list({ status: 'pending' }).some((row) => row.name === 'constructor'),
+    protoWorld.proposals.list({ status: 'pending' }).map((row) => row.name).join(', '),
+  );
+
+  // `prototype` is the other legal prototype-shaped name, but it is NOT a member
+  // of Object.prototype, so it must take the ordinary user-skill path.
+  const prototypeNote = String(
+    await call(protoWorld.tools.learn, { action: 'note', statement: RULE, kind: 'technique', umbrella: 'prototype', session: 's-proto' }),
+  );
+  check('`prototype` is a normal unadopted user skill: the candidate line', /candidate for prototype — adopt to collect/.test(prototypeNote), prototypeNote);
+  // `toString` is the collision that CANNOT be reached: the host grammar is
+  // kebab-case only, so the uppercase Object.prototype member is an illegal name.
+  const toStringNote = String(
+    await call(protoWorld.tools.learn, { action: 'note', statement: RULE, kind: 'technique', umbrella: 'toString', session: 's-proto' }),
+  );
+  check('`toString` never reaches the lookup: it is not a legal skill name', /^未写入：技能名不合法/.test(toStringNote), toStringNote);
+
+  // The producer's own two answers for these names, without a tool in front of
+  // them: `proposeFor('constructor')` must be `missing`, never `umbrella-target`
+  // (which is what a truthiness test on `UMBRELLAS` returned).
+  const protoMissing = review.proposeFor({ name: 'constructor', rule: RULE });
+  eq('proposeFor on a non-existent `constructor` answers missing', protoMissing.reason, 'missing');
+  const protoUnknownNote = String(
+    await call(tools.learn, { action: 'note', statement: RULE, kind: 'technique', umbrella: 'constructor', session: 's-target' }),
+  );
+  check('and naming a non-existent `constructor` is refused as unknown, not crashed', /技能不存在：constructor/.test(protoUnknownNote), protoUnknownNote);
+
+  // --- the 63-character creation cap is not a targeting rule ---------------
+  // The host grammar has no length rule, so a 64-character name is a legal
+  // adopted skill and must be targetable. The plugin's own cap lives in
+  // `skills.create` and must not claim the host would ignore the name.
+  const LONG_NAME = `fx-${'a'.repeat(61)}`;
+  eq('the long fixture name is 64 characters', LONG_NAME.length, 64);
+  const longFile = putSkill(LONG_NAME);
+  const longBytes = readFileSync(longFile);
+  managed.setAdopted(LONG_NAME, true);
+  const longText = String(
+    await call(tools.learn, { action: 'note', statement: RULE, kind: 'technique', umbrella: LONG_NAME, session: 's-target' }),
+  );
+  check('a 64-character host-legal adopted skill can be named', /已提提案（未写入文件）/.test(longText), longText);
+  eq('and it got a proposal under its own name', proposals.list({ status: 'pending' }).filter((row) => row.name === LONG_NAME).length, 1);
+  check('the long target file is byte-identical', readFileSync(longFile).equals(longBytes));
+  const tooLong = skills.create({ name: 'b'.repeat(64), description: '超长名字的创建预算测试技能', body: '# x\n' });
+  eq('creation still refuses a name past the plugin budget', tooLong.ok, false);
+  check('and says it is the plugin budget, not a host rule', /本插件创建时上限/.test(tooLong.reason) && /宿主本身不限长/.test(tooLong.reason), tooLong.reason);
+  check('never claiming the host would ignore it', !/宿主不会报错/.test(tooLong.reason) && !/宿主会静默忽略/.test(tooLong.reason), tooLong.reason);
 }
 
 // ============================================================ 4. text

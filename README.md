@@ -13,7 +13,7 @@
 | 产出形态 | 普通 DSH 技能（`<DSH_HOME>/skills/<name>/SKILL.md`，深度 1），不是第二套注册表 |
 | 破坏性操作 | 先鉴权（`managed.json`）、后留痕（`ledger.jsonl`）、归档从不删除 |
 | 看得见的反馈 | 每个回合结束后，在回复下方留一行彩色回执，写清这个回合学到了什么 |
-| 自测 | `npm test` —— 宿主半边 29 节 1334 条断言，浏览器半边 494 条，零 npm 依赖（创建路径需要本机 `skillctl`，见「自测」） |
+| 自测 | `npm test` —— 宿主半边 29 节 1353 条断言，浏览器半边 494 条，零 npm 依赖（创建路径需要本机 `skillctl`，见「自测」） |
 
 ---
 
@@ -286,7 +286,7 @@ v0.2.3 之后有人把 16 个模块重读了一遍、自己跑了自测、在临
 - `ctx.tools.guard()` —— 关掉后门。技能库里的文件不再能被 `write` / `edit` 直接改：专属根整个是插件的，共享根**按技能名**判（共享根里还有别人的技能，一个拒绝 `<dshHome>/skills` 下一切路径的守卫，是在禁止别人改自己的文件）。路径比较是**词法归一化**的，所以 `…/learned/x/../../learned/x/SKILL.md` 这种爬出去再爬回来的写法照样拦得住。守卫在**探测之后**才挂——它要拿 `learnedDir` 做比较，而插件在那之前还不知道哪个根算数。
 - 队列提醒为什么不用 `agent.inject()`：`inject` 把消息放进收件箱但**不唤醒**智能体，所以它无法让模型在触发它的那个回合里动手；而它可以在队列被读取的那一刻再次触发——一个等着发生的循环。提示词段落每次都在同一个位置说同一件事，不会循环。
 
-自检现在 **29 节 1334 条断言**（浏览器半边 494 条）：新增 `host` 一节（守卫该拦的拦、不该拦的放行、`isInside` 的六条边界、队列为空时不产生一个字的提醒、钩子一个都挂不上时报出原因），`ledger` 一节（真实 hits 序列 `1,2,3,4,5`、轮转、有界读、`propose` 行确实变小），以及医生新增的 `host-hooks` 检查——**只有 `tools.guard` 挂了才算故障**：两段提示词是建议，而守卫是「技能只能经 `learn_skill_manage` 修改」这句话的凭据；没有它，那句话只是提示词里的说法。
+自检现在 **29 节 1353 条断言**（浏览器半边 494 条）：新增 `host` 一节（守卫该拦的拦、不该拦的放行、`isInside` 的六条边界、队列为空时不产生一个字的提醒、钩子一个都挂不上时报出原因），`ledger` 一节（真实 hits 序列 `1,2,3,4,5`、轮转、有界读、`propose` 行确实变小），以及医生新增的 `host-hooks` 检查——**只有 `tools.guard` 挂了才算故障**：两段提示词是建议，而守卫是「技能只能经 `learn_skill_manage` 修改」这句话的凭据；没有它，那句话只是提示词里的说法。
 
 ### v0.3.2：变异测试没抓住的那几个守卫
 
@@ -618,7 +618,7 @@ Hermes 的机制是：每轮结束后由**一个独立的后台审查 agent** �
 
 **四、上限不叫「软上限」。** 四处文案（`lib/review.js` 两处、`lib/tools.js` 一处、README 配置表）把它写成「软上限」，而闸门 `if (overBudget && source !== 'user-request')` 是**直接拒绝**。一个自称软的限额就是没人会去合并的限额。四处全部改口，并加了一条断言：**任何 `lib/*.js` 都不许再出现「软上限」**。
 
-**自检：29 节 1334 条断言**（浏览器半边 494 条），全绿。
+**自检：29 节 1353 条断言**（浏览器半边 494 条），全绿。
 
 ---
 
@@ -644,7 +644,7 @@ Hermes 的机制是：每轮结束后由**一个独立的后台审查 agent** �
 
 **八、回执看不见自动路径——这条故意没做。** 事实核对过：`learn` 的自动路径（审查 → 候选 → `source: 'user'` + `remember-request` 时直接落盘）**不产生任何工具调用**，而回执只折叠 `learn*` 的工具调用，所以它写下的规则在界面上是零行。宿主侧的 API 也核实过（`wire` 不是服务，而是 `ProjectionDefinition` 上的可选字段；`ctx.sessionProjections.register()` 是标准扩展点，树内约 20 个插件在用它；`ctx.on('session/event')` + `wire.view` 会把值推给浏览器半边，浏览器侧经 `projections.faceOf(key)` 读）。没有做，是因为**浏览器半边的消费者没法在没有重启的情况下验证**，而这个插件自己的纪律第一条就是「加一个键，必须同时加它的读者」——先发一个没有读者的生产者，正是它一路在抓的那个缺陷。所以这一版只**说实话**：回执反映的是模型**主动**调用的 `learn*`，自动路径写下的规则**不会**出现在回执里；想知道这个会话到底学没学到东西，看 `learn action=status` 的「本会话」行，或者 `learn action=doctor` 的 `host-hooks`。
 
-**自检：29 节 1334 条断言**（浏览器半边 494 条），全绿。
+**自检：29 节 1353 条断言**（浏览器半边 494 条），全绿。
 
 ---
 
@@ -665,7 +665,7 @@ Hermes 的机制是：每轮结束后由**一个独立的后台审查 agent** �
 
 现场验证（真实技能库、真实代码）：`1107/1200` 字符，四把伞全部出现，而且刚写进去的那条 PowerShell 规则就在 `tool-recovery` 的最上面——**写进去，下一次就读得到**，这个回路第一次在数据里闭上。
 
-**自检：29 节 1334 条断言**（浏览器半边 494 条），全绿。
+**自检：29 节 1353 条断言**（浏览器半边 494 条），全绿。
 
 ---
 
@@ -681,7 +681,7 @@ Hermes 的机制是：每轮结束后由**一个独立的后台审查 agent** �
 - **规则写入的一致性与预算一起进锁。** 去重、预算判断、构造正文、整文件替换现在处在同一把锁里，并按“加入这一条后的正文长度”判断上限；两个会话不能再同时从旧快照得出“可写”并制造双胞胎或越线。
 - **热重载不再留下幽灵钩子。** 技能根探测是异步的；插件如果在探测返回前已被卸载，旧实例以前仍会在 `.finally()` 里重新注册 context 与 guard。现在清理先标记 `disposed`，迟到的探测只结束自己，不碰替换实例。
 
-**自检：29 节 1334 条断言**（浏览器半边 494 条），全绿。
+**自检：29 节 1353 条断言**（浏览器半边 494 条），全绿。
 
 ---
 
@@ -718,7 +718,7 @@ Hermes 的机制是：每轮结束后由**一个独立的后台审查 agent** �
 
 | 工具 | 用途 | action | 主要参数 |
 |---|---|---|---|
-| `learn` | 状态、检索、候选、历史、撤销、整理、体检、图、写笔记 | `status`(默认) / `list` / `view` / `pending` / `history` / `undo` / `consolidate` / `organize` / `doctor` / `graph` / `note` / `pin` / `archive` / `restore-pending` / `drop-pending` | `name`、`ruleId`、`statement`、`kind` ∈ `remember-request` `user-preference` `user-correction` `durable-fact` `technique` `recovered-failure` `skill-wrong`、`session`、`umbrella` ∈ `durable-preferences` `tool-recovery` `environment-facts`、`pinned`、`adopt`、`dryRun`、`query`、`fp`、`reason` |
+| `learn` | 状态、检索、候选、历史、撤销、整理、体检、图、写笔记 | `status`(默认) / `list` / `view` / `pending` / `history` / `undo` / `consolidate` / `organize` / `doctor` / `graph` / `note` / `pin` / `archive` / `restore-pending` / `drop-pending` | `name`、`ruleId`、`statement`、`kind` ∈ `remember-request` `user-preference` `user-correction` `durable-fact` `technique` `recovered-failure` `skill-wrong`、`session`、`umbrella`（note 的落点）∈ `durable-preferences` `tool-recovery` `environment-facts` `agent-engineering`，或任意一个**已存在的技能名**（本插件建的技能直接写入；已采纳的用户技能只提提案、批准后才写文件；未采纳只返回候选）、`pinned`、`adopt`、`dryRun`、`query`、`fp`、`reason` |
 | `learn_review` | 手动跑一次回合后审查 | `run` / `dry-run`(默认) | `session`、`minWeight` |
 | `learn_curator` | 生命周期维护（每 10 分钟问一次是否到期） | `status` / `run` / `dry-run` / `pause` / `resume` | `force` |
 | `learn_skill_manage` | **唯一被校验的技能文件写入口** | `create`(默认) / `update` / `read` / `delete` / `archive` | `name`、`description`、`whenToUse`、`summary`、`conditions`、`steps`、`pitfalls`、`verification`、`notApplicable`、`body`、`overwrite`、`adopt`、`dropRules`、`confirm` |
@@ -726,7 +726,7 @@ Hermes 的机制是：每轮结束后由**一个独立的后台审查 agent** �
 
 几个约定：
 
-- `learn action=note` 与 `learn_skill_manage create` 的差别是**落点**：前者往四把伞里加一条规则（走 `review.remember()` 的门槛与去重），后者是独立技能文件。
+- `learn action=note` 与 `learn_skill_manage create` 的差别是**落点**：前者往四把伞里加一条规则（走 `review.remember()` 的门槛与去重），或者点名一个**已存在的技能**——内置伞直接写，已采纳的用户技能只提提案（补丁进审查队列，批准之后才改文件），未采纳的只返回候选、不收集；后者是独立技能文件。
 - `learn_skill_manage` 的 `description` **必填**——它是未来唯一的路由信号；超过 500 字会**拒收**（不是截断），理由里直接说「被截掉的往往正是触发词」。
 - `learn_skill_manage create` 撞上已有技能时：本插件自己建的要 `overwrite=true`；**不是它建的**（不在 `managed.json`）要 `adopt=true`，否则拒绝覆盖用户自己写的技能。
 - `delete` / `archive` 的鉴权是函数第一句；`archive` 是移动，`delete` **默认也是先移动**（归档后返回路径、账本记 `recoverable: true`），只有 `confirm=true` 才真的 `rmSync`，两者都写账本（`skill.archive` / `skill.delete`）。
@@ -908,7 +908,7 @@ node scripts/selftest.mjs
 当前实际状态（fork 分支 `master`，Linux；`README-FORK.md` 记录了这条基线是怎么来的）：
 
 ```
-1333/1334 checks passed, 1 FAILED
+1352/1353 checks passed, 1 FAILED
 
   FAIL  host — …: case does not matter on a drive path
 494/494 checks passed
