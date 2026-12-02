@@ -22,7 +22,7 @@
  */
 
 import { execFileSync } from 'node:child_process';
-import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, readlinkSync, renameSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { basename, dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -1339,6 +1339,15 @@ start('producer — adopted skills get proposals, not rewrites');
   // actionability gate as every other write path; the producer is downstream of
   // that gate, not a way around it.
   const RULE = '采纳之后的技能只收提案：把规则插进 `## 规则` 段，frontmatter 一个键都不动';
+  /**
+   * The frontmatter BYTES of a skill file.
+   *
+   * Rule surgery (undo / replace / consolidate) must not re-render them: the old
+   * route (`skills.write`) emitted only name/description and silently dropped
+   * `metadata:` and `disable-model-invocation: true`. Comparing the head is how
+   * that regression is caught; comparing `readRules().length` never was.
+   */
+  const headOf = (text) => String(text).slice(0, String(text).length - parseFrontmatter(text).body.length);
 
   // --- the unadopted target: a candidate, and no write ---------------------
   const unadopted = putSkill(home, 'fx-producer-unadopted');
@@ -1449,6 +1458,14 @@ start('producer — adopted skills get proposals, not rewrites');
   const undone = review.undoRule('fx-producer-adopted', visibleRule.id);
   eq('undoRule removes the rule it just wrote', undone.ok, true);
   eq('and nothing is left in the rules section', skills.readRules('fx-producer-adopted').length, 0);
+  // THE frontmatter pin for the undo leg: the head is the SAME BYTES it was
+  // before the undo (and before the apply). The old removeRule rebuilt the file
+  // through `skills.write`, which kept name/description only — so a rule in a
+  // user-authored skill could be added safely and then destroyed by undoing it.
+  const afterUndo = readFileSync(adopted.file, 'utf8');
+  eq('undoRule keeps the frontmatter head byte-identical', headOf(afterUndo), headOf(adopted.text));
+  check('metadata: survives undo', /^metadata:\n {2}source: manual\n {2}verified: "2026-01-01"\n {2}tier: library\n/m.test(afterUndo), headOf(afterUndo));
+  check('disable-model-invocation: survives undo', /^disable-model-invocation: true$/m.test(afterUndo), headOf(afterUndo));
 
   // --- adopted + an existing `## 规则`: the rule goes INSIDE it ------------
   const section = putSectionSkill(home, 'fx-producer-section');
@@ -1488,12 +1505,64 @@ start('producer — adopted skills get proposals, not rewrites');
   const sectionUndone = review.undoRule('fx-producer-section', newSectionRule.id);
   eq('undoRule addresses the appended rule, not its neighbour', sectionUndone.ok, true);
   eq('and the pre-existing rule survives', skills.readRules('fx-producer-section').map((rule) => rule.id).join(','), 'keep0001');
+  eq('the undo keeps the frontmatter head byte-identical', headOf(readFileSync(section.file, 'utf8')), headOf(section.text));
+  check('metadata: survives the undo on an existing-section skill', /^metadata:\n {2}source: manual\n/m.test(readFileSync(section.file, 'utf8')));
+
+  // --- replaceRule: one rule's wording, nothing else -----------------------
+  // Same frontmatter pin as undo. `replaceRule` is the third route that used to
+  // call `skills.write` and regenerate the whole document.
+  const replaceSkill = putSectionSkill(home, 'fx-producer-replace');
+  const replaced = skills.replaceRule('fx-producer-replace', 'keep0001', '换过措辞的既有规则。');
+  eq('replaceRule succeeds', replaced.ok, true);
+  const afterReplace = readFileSync(replaceSkill.file, 'utf8');
+  eq('replaceRule keeps the frontmatter head byte-identical', headOf(afterReplace), headOf(replaceSkill.text));
+  check('metadata: survives replaceRule', /^metadata:\n {2}source: manual\n {2}verified: "2026-01-01"\n {2}tier: library\n/m.test(afterReplace), headOf(afterReplace));
+  check('disable-model-invocation: survives replaceRule', /^disable-model-invocation: true$/m.test(afterReplace), headOf(afterReplace));
+  eq(
+    'the rule text is what changed',
+    parseRuleLine((skills.readRules('fx-producer-replace')[0] || { raw: '' }).raw).text,
+    '换过措辞的既有规则。',
+  );
+  eq(
+    'and the following section is still byte-identical',
+    afterReplace.slice(afterReplace.indexOf('## 备注')),
+    replaceSkill.text.slice(replaceSkill.text.indexOf('## 备注')),
+  );
+
+  // --- consolidate: merge duplicates, nothing else ------------------------
+  const dupSkill = putSectionSkill(home, 'fx-producer-consolidate');
+  const dupText = dupSkill.text.replace(
+    '- 既有规则先留着。 <!-- r:keep0001 -->',
+    [
+      '- 提交前先跑 `node scripts/selftest.mjs`，再检查账本。 <!-- r:dup0001 -->',
+      '- 提交前先跑 `node scripts/selftest.mjs`，再检查 `.dsh` 下的账本。 <!-- r:dup0002 -->',
+    ].join('\n'),
+  );
+  writeFileSync(dupSkill.file, dupText, 'utf8');
+  eq('the consolidate fixture starts with two near-duplicate rules', skills.readRules('fx-producer-consolidate').length, 2);
+  const consolidated = review.consolidate({ umbrella: 'fx-producer-consolidate', dryRun: false });
+  const consolidateEntry = consolidated.report.find((entry) => entry.umbrella === 'fx-producer-consolidate') || {};
+  eq('consolidate merges the pair', Array.isArray(consolidateEntry.merges) ? consolidateEntry.merges.length : -1, 1);
+  eq('leaving one rule', skills.readRules('fx-producer-consolidate').length, 1);
+  const afterConsolidate = readFileSync(dupSkill.file, 'utf8');
+  eq('consolidate keeps the frontmatter head byte-identical', headOf(afterConsolidate), headOf(dupText));
+  check('metadata: survives consolidate', /^metadata:\n {2}source: manual\n {2}verified: "2026-01-01"\n {2}tier: library\n/m.test(afterConsolidate), headOf(afterConsolidate));
+  check('disable-model-invocation: survives consolidate', /^disable-model-invocation: true$/m.test(afterConsolidate), headOf(afterConsolidate));
+  eq(
+    'and the following section is still byte-identical',
+    afterConsolidate.slice(afterConsolidate.indexOf('## 备注')),
+    dupText.slice(dupText.indexOf('## 备注')),
+  );
 
   // --- a target the loop created may be updated directly -------------------
   const loop = skills.create({
     name: 'fx-producer-loop-made',
     description: 'loop 自己建的技能可以被自己更新',
-    body: '# loop made\n\n## 规则\n\n- 第一条由 create 写下的规则。 <!-- r:first001 -->\n',
+    // The rules section is deliberately NOT last: with a later `## 备注`, an
+    // EOF-anchored append would land outside the section and fail the readRules /
+    // budget / undo assertions below. A last-section fixture passed under both
+    // anchors, which is why the earlier version did not pin the anchor at all.
+    body: '# loop made\n\n## 规则\n\n- 第一条由 create 写下的规则。 <!-- r:first001 -->\n\n## 备注\n\n这一段不是规则，直接追加不能落进来。\n',
     language: 'zh',
     provenance: { source: 'learn' },
   });
@@ -1513,8 +1582,16 @@ start('producer — adopted skills get proposals, not rewrites');
   eq('no proposal was filed for it', proposals.list().some((item) => item.name === 'fx-producer-loop-made'), false);
   const afterLoop = readFileSync(loop.path, 'utf8');
   check('the rule is in the file', afterLoop.includes(loopRule));
-  check('and the untouched part is a prefix of the result', afterLoop.startsWith(beforeLoop.trimEnd()));
+  check('and it landed inside the rules section, before the next heading', afterLoop.indexOf(loopRule) < afterLoop.indexOf('## 备注'));
+  eq(
+    'the later section is byte-identical',
+    afterLoop.slice(afterLoop.indexOf('## 备注')),
+    beforeLoop.slice(beforeLoop.indexOf('## 备注')),
+  );
+  eq('the direct write keeps the frontmatter head byte-identical', headOf(afterLoop), headOf(beforeLoop));
   check('its metadata block survives the direct write', /^metadata:\n {2}source: learn\n/m.test(afterLoop));
+  // These three now DISTINGUISH the anchors: the section is not last, so an EOF
+  // append would leave the new bullet outside `## 规则`.
   eq('readRules sees the directly appended rule', skills.readRules('fx-producer-loop-made').length, 2);
   eq('and the budget counts it', direct.budget, 2);
   eq('a normal append is not over the ceiling', direct.overBudget, false);
@@ -1568,11 +1645,15 @@ start('producer — adopted skills get proposals, not rewrites');
   renameSync(linkSkill.path, linkTarget);
   symlinkSync(linkTarget, linkSkill.path);
   const linkTargetBefore = readFileSync(linkTarget, 'utf8');
+  // A directory listing, not a guessed temp name: the writer stages
+  // `SKILL.md.tmp-<pid>`, so the previous `SKILL.md.tmp` check could never see a
+  // stray file and stayed green with the refusal removed.
+  const linkEntriesBefore = readdirSync(linkDirPath).sort().join(',');
   const linkDirect = review.proposeFor({ name: 'fx-producer-link', rule: '符号链接的 `SKILL.md` 不该被直接写入', session: 's-producer' });
   eq('a symlinked SKILL.md is refused, not materialised', linkDirect.reason, 'symlinked');
-  eq('the link is still a link', lstatSync(linkSkill.path).isSymbolicLink(), true);
+  eq('the entry is still the same symlink', readlinkSync(linkSkill.path), linkTarget);
   eq('and its target is untouched', readFileSync(linkTarget, 'utf8'), linkTargetBefore);
-  check('and no regular file appeared beside it', !existsSync(join(linkDirPath, 'SKILL.md.tmp')));
+  eq('and no new entry appeared in the skill directory at all', readdirSync(linkDirPath).sort().join(','), linkEntriesBefore);
 
   // --- the model-facing receipt tells the truth ---------------------------
   // `learn action=note` used to print `已写入 ${result.umbrella} 的规则` for every
