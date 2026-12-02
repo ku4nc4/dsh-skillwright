@@ -39,6 +39,7 @@ import { migrateOwnSkills, optionalSkillsService, pickSurvivor, probeLearnedRoot
 import { createManaged } from '../lib/managed.js';
 import { LEARNED_PROVIDER, LEARNED_RANK, createLearnedProvider, registerLearnedProvider } from '../lib/provider.js';
 import { reviewPrompt, assertCacheSafeRequest, parseReviewAnswer, resolveReviewModel } from '../lib/reviewer.js';
+import { disciplineSection, pickDisciplineLanguage } from '../lib/host.js';
 import { SELF_REFERENCE_RE, classifyRoute, targetBySubject, createProposals, createReview, parseRuleLine, renderRule, RULE_BUDGET, RULE_BUDGET_CHARS, UMBRELLAS } from '../lib/review.js';
 import {
   MAX_RULE_LINE_CHARS,
@@ -5287,7 +5288,10 @@ start('tools — the model-facing boundary');
   const status = await call(tools.learn, { action: 'status' });
   check(
     'status reports the write target',
-    String(JSON.stringify(status)).includes(skills.learnedDir) && /宿主技能根|深度 1/.test(String(status)),
+    // Both languages accepted: the output follows `language.fallback`, and this
+    // fixture does not pin one, so asserting only the Chinese wording would make
+    // the English default look like a regression.
+    String(JSON.stringify(status)).includes(skills.learnedDir) && /宿主技能根|深度 1|host skill root/.test(String(status)),
     status,
   );
 
@@ -6738,7 +6742,12 @@ start('host — the guard refuses the wrong door and the nudge stays quiet when 
   sameList('the changing data uses runtime context', contexts.map((spec) => spec.name), ['learn-queue', 'learn-rules']);
   eq('the discipline section is byte-stable text', typeof specs[0].text, 'string');
   eq('and declares no interpolation', specs[0].interpolate, false);
-  eq('the discipline section is registered once, not per turn', specs[0].text, DISCIPLINE_SECTION);
+  // The default install is English: the block used to be Chinese-only, which made
+  // an English-speaking session get an agent answering in Chinese. `DISCIPLINE_SECTION`
+  // is kept as the Chinese block for compatibility, so this compares against the
+  // language the hook actually installs by default.
+  eq('the discipline section is registered once, not per turn', specs[0].text, disciplineSection('en'));
+  eq('and the compatibility constant is still the Chinese block', DISCIPLINE_SECTION, disciplineSection('zh'));
   // The order is not cosmetic: it decides where in the assembled prompt the block
   // lands, and the README promises a position. Mutating 90 to 95 changed nothing
   // that any test could see.
@@ -7356,6 +7365,60 @@ start('repair — real signatures parse');
 }
 
 // ============================================================ docs
+
+start('discipline — the prompt block follows the session, not the author');
+{
+  // THE BUG THIS SECTION EXISTS FOR: the plugin injected a Chinese-only block
+  // into every session's system prompt. The model reads that block as its
+  // instructions, so an English-speaking user got an agent that answered in
+  // Chinese — replies they could not read. The fix is that the block follows the
+  // SESSION's language; fixing it by hardcoding English instead would be the same
+  // bug with a different constant, so both directions are asserted.
+  const zh = disciplineSection('zh');
+  const en = disciplineSection('en');
+  check('there is a Chinese block', /[\u4e00-\u9fff]/.test(zh));
+  check('and an English block that is not the Chinese one', en !== zh && /Learning loop/.test(en));
+  eq('the English block carries no Chinese prose', /[\u4e00-\u9fff]/.test(en), false);
+  eq('unknown or missing language falls back to English', disciplineSection(undefined), en);
+  eq('and so does nonsense', disciplineSection('xx'), en);
+  // Both blocks must teach the same mechanism: the action test, the backtick
+  // rule, and the single validated writer. A block that translated the prose but
+  // dropped the rules would read fine and teach nothing.
+  for (const [label, text] of [['English', en], ['Chinese', zh]]) {
+    check(`the ${label} block names the single writer`, text.includes('learn_skill_manage'));
+    check(`the ${label} block explains the backtick rule`, text.includes('`') || text.includes('\\`'));
+  }
+  check('the English block states the action test', en.includes('action test'));
+  check('and the size limit', en.includes('200'));
+
+  // The nudge lands in EVERY prompt as runtime context, so it follows the same
+  // rule: written in the session's language, not the author's.
+  const nudged = queueNudge([{ umbrella: 'x', statement: 'a lesson', fp: 'abc' }], 'en');
+  eq('the English nudge carries no Chinese', /[\u4e00-\u9fff]/.test(nudged), false);
+  check('and still names the two ways to resolve it', nudged.includes('restore-pending') && nudged.includes('drop-pending'));
+  check('the Chinese nudge is still available', /[\u4e00-\u9fff]/.test(queueNudge([{ umbrella: 'x', statement: 'y', fp: 'z' }], 'zh')));
+  eq('an empty queue says nothing in either language', queueNudge([], 'en') + queueNudge([], 'zh'), '');
+  eq('the nudge defaults to English, never to Chinese', /[\u4e00-\u9fff]/.test(queueNudge([{ umbrella: 'x', statement: 'y', fp: 'z' }])), false);
+
+  eq('an English session picks English', pickDisciplineLanguage('can you check the build'), 'en');
+  eq('a Chinese session picks Chinese', pickDisciplineLanguage('帮我看看构建'), 'zh');
+  eq('and an empty sample is not guessed', pickDisciplineLanguage(''), 'en');
+
+  // The installer: the session switches it, and it switches at most once.
+  const installs = [];
+  const systemPrompt = { section(args) { installs.push(args.text); return () => {}; }, context() { return () => {}; } };
+  const ctx = { get: (key) => (key === 'systemPrompt' ? systemPrompt : null) };
+  const auto = createHostHooks({ ctx, disciplineLanguage: 'auto' });
+  eq('a fresh auto hook starts English', auto.language.current, 'en');
+  eq('an English session changes nothing', auto.language.forSession('check the build'), false);
+  eq('a Chinese session switches it', auto.language.forSession('帮我看看构建'), true);
+  eq('and the section is now Chinese', auto.language.current, 'zh');
+  eq('switching again is a no-op, so the prefix is not churned', auto.language.forSession('又一句中文'), false);
+  // A pinned language is the user's decision and a session cannot override it.
+  const pinned = createHostHooks({ ctx, disciplineLanguage: 'zh' });
+  eq('a pinned Chinese install starts Chinese', pinned.language.current, 'zh');
+  eq('and an English session cannot override the pin', pinned.language.forSession('english only'), false);
+}
 
 start('reviewer — the cache contract, and the second consent switch');
 {

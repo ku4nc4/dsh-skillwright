@@ -108,11 +108,11 @@ Verified on a real library of 247 skills. The numbers below are counted by the t
 typed by hand.
 
 ```
-32 sections 1718 assertions
-1717/1718 checks passed, 1 FAILED
+33 sections 1745 assertions
+1744/1745 checks passed, 1 FAILED
 ```
 
-- `npm test` — **32 sections, 1718 assertions** on the host half, **852 assertions** on the
+- `npm test` — **33 sections, 1745 assertions** on the host half, **852 assertions** on the
   browser half.
 - The one failure is an assertion about Windows drive-letter paths. It fails identically on
   pristine upstream and cannot pass on Linux. It is environmental, and it is left failing
@@ -238,7 +238,7 @@ dsh plugin --profile web add github:ku4nc4/dsh-skillwright
 ### 哪些能信，哪些不能
 
 在 247 个技能的真实库上验证过，下面的数字由自测数出来，不是手写的：宿主断言
-**1717/1718**、浏览器断言 **852/852**。唯一失败的那条是 Windows 盘符路径断言，在原生上游上
+**1744/1745**、浏览器断言 **852/852**。唯一失败的那条是 Windows 盘符路径断言，在原生上游上
 同样失败、在 Linux 上不可能通过——属于环境问题，且**故意留着不删**：删掉它就会盖住同一段里
 下一个真实的失败。
 
