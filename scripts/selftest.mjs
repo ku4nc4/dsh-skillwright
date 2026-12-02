@@ -2957,6 +2957,24 @@ start('regression — the false positives the LIVE run actually produced');
       false,
     );
   }
+  // The apply_patch hunk error needs BOTH fixes to be refused, and each was found
+  // separately: WITH a POSIX path the MACHINE_PATH_RE fix catches it, and WITHOUT any
+  // path only the transient list can — which knew about `old_string` but not about
+  // `hunk ... does not match`, the wording apply_patch actually uses. Re-issuing the
+  // patch against freshly read context is the documented remedy, so this heals in the
+  // same session exactly like the other transient edit errors.
+  const hunkErrors = [
+    'apply_patch: Error: Patch rejected before any change: hunk at patch line 3 (oldLines) does not match',
+    'apply_patch: Error: Patch rejected before any change (1 problems): - operation 1 (update /root/x/a.mjs): cannot patch "/root/x/a.mjs": hunk at patch line 3 (oldLines) does not match — eq(',
+  ];
+  for (const [i, text] of hunkErrors.entries()) {
+    eq(`a pathless apply_patch hunk error #${i + 1} is refused`, looksLikeToolEnvelope(text), true);
+    eq(
+      `and pathless apply_patch hunk error #${i + 1} is not learned from`,
+      gateObservation({ statement: text, kind: 'RECOVERED_FAILURE', resolved: true }, { source: 'auto-tool' }).ok,
+      false,
+    );
+  }
   // The other direction, which is the whole point: a rule that NAMES the cause and
   // the fix still passes even though it mentions the same error. Otherwise the new
   // gate would just be a ban on ever learning from a failure.
