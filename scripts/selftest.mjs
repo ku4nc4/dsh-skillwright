@@ -3885,7 +3885,7 @@ start('curator — one idle basis, seed-first-tick, archive-only');
 start('curator scope — only skills this loop created are ever archived');
 {
   const home = makeHome('curator-scope');
-  const { curator, store, skills, managed, tools, review } = makeWorld(home);
+  const { curator, store, skills, managed, tools, review, graph } = makeWorld(home);
   const LONG_AGO = Date.now() - 40 * 24 * 3600 * 1000;
   /** Backdate a skill's file so the day-based thresholds see an old skill. */
   const age = (name) => utimesSync(skills.fileFor(name), new Date(LONG_AGO), new Date(LONG_AGO));
@@ -3922,6 +3922,16 @@ start('curator scope — only skills this loop created are ever archived');
   age('fx-scope-owned-old');
   eq('the record claims ownership of the file', managed.isManaged('fx-scope-owned-old'), true);
   eq('but not authorship', managed.createdBy('fx-scope-owned-old'), null);
+  // A user original the host HAS loaded three times. The old note said the loads
+  // kept it alive and offered `learn action=archive`; both are wrong — authorship
+  // withheld the move, and following the hint is refused. This combination
+  // (ineligible + well used + old) became reachable only when old originals moved
+  // from `skip` to `stale`, so it is the case the older fixtures (loads: 0) miss.
+  skills.write('fx-scope-well-used-original', { description: '用户原创，被加载过 3 次', body: '# user\n' });
+  for (const session of ['u1', 'u2', 'u3']) {
+    managed.recordUse('fx-scope-well-used-original', { session, at: new Date(LONG_AGO).toISOString() });
+  }
+  age('fx-scope-well-used-original');
 
   // The loop's own skills, in the three states that matter.
   eq('the loop can create a fixture', learned('fx-scope-learned').ok, true);
@@ -3952,10 +3962,28 @@ start('curator scope — only skills this loop created are ever archived');
   eq('an old adopted original is reported stale, never archived', row('fx-scope-adopted').action, 'stale');
   eq('an old never-recorded original is reported stale too', row('fx-scope-unrecorded').action, 'stale');
   eq('a managed but not loop-created skill is reported stale, never archived', row('fx-scope-owned-old').action, 'stale');
+  eq('a well-used user original is still ineligible', row('fx-scope-well-used-original').eligible, false);
+  eq('and still reported stale, not archived', row('fx-scope-well-used-original').action, 'stale');
+  eq('its three loads are real', row('fx-scope-well-used-original').loads, 3);
+  check(
+    'the note offers no archive affordance for an original',
+    !/learn action=archive/.test(String(row('fx-scope-well-used-original').note || '')),
+    row('fx-scope-well-used-original'),
+  );
+  check(
+    'and says authorship, not usage, withholds the move',
+    /作者身份/.test(String(row('fx-scope-well-used-original').note || '')),
+    row('fx-scope-well-used-original'),
+  );
   eq('the loop-created skill is the archive candidate', row('fx-scope-learned').action, 'archive');
   eq('a pinned loop skill is skipped outright', row('fx-scope-pinned').action, 'skip');
   eq('a recently loaded loop skill is kept, not archived', row('fx-scope-loaded').action, 'keep');
   eq('three old loads keep a loop skill at stale', row('fx-scope-well-used').action, 'stale');
+  check(
+    'a well-used loop skill keeps the manual archive hint, because it is true there',
+    /learn action=archive name=fx-scope-well-used/.test(String(row('fx-scope-well-used').note || '')),
+    row('fx-scope-well-used'),
+  );
   eq('ownership and archive eligibility are different questions', row('fx-scope-adopted').managed, false);
   eq('a managed row can still be ineligible', row('fx-scope-owned-old').managed, true);
   eq('and carry the eligibility answer separately', row('fx-scope-owned-old').eligible, false);
@@ -3974,6 +4002,7 @@ start('curator scope — only skills this loop created are ever archived');
   eq('the adopted original is still in the library', skills.exists('fx-scope-adopted'), true);
   eq('the never-recorded original is still in the library', skills.exists('fx-scope-unrecorded'), true);
   eq('the owned-but-not-authored skill is still in the library', skills.exists('fx-scope-owned-old'), true);
+  eq('the well-used original is still in the library', skills.exists('fx-scope-well-used-original'), true);
   eq('the pinned loop skill is still in the library', skills.exists('fx-scope-pinned'), true);
 
   // Archive is a MOVE: the directory is the same bytes one level over, and
@@ -3991,6 +4020,15 @@ start('curator scope — only skills this loop created are ever archived');
   eq('and the pass invents no record for the never-recorded skill', managed.facts('fx-scope-unrecorded'), null);
   const again = curator.run({ dryRun: false, force: true });
   sameList('a second pass has nothing left to archive', (again.moved || []).map((entry) => entry.name), []);
+
+  // A graph-driven panel reads nodes, not snapshot rows, so the same two facts
+  // must be on the node: `managed` alone cannot tell stale-withheld-by-authorship
+  // from stale kept alive by usage.
+  const graphNodes = graph.build({ persist: false }).nodes;
+  const graphNode = (name) => graphNodes.find((node) => node.label === name) || {};
+  eq('the graph carries ownership on the node', graphNode('fx-scope-owned-old').managed, true);
+  eq('and authorship eligibility beside it', graphNode('fx-scope-owned-old').eligible, false);
+  eq('a loop-created node is eligible', graphNode('fx-scope-pinned').eligible, true);
 
   // The two report paths must not borrow the word "managed" for a record that
   // holds adoption state only (Task 3's I4, re-checked after Task 6 stopped
