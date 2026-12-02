@@ -79,6 +79,15 @@ removes the one thing that makes it unsafe: **the autonomous overwrite**.
    For a skill that already exists it only files a reviewable **unified diff**. The diff is
    applied as a **textual patch**, so untouched frontmatter survives byte-identically by
    construction, and nothing is applied without approval of that specific diff.
+
+   **The byte-identity guarantee is about the PROPOSAL path.** `learn_skill_manage
+   action=update` is the other way to change an existing file, and until 2026-12-02 it was
+   not equivalently safe: it rebuilt the document, which silently dropped `metadata:`,
+   `disable-model-invocation:` and `learn-when:` from the file it rewrote. It now splices
+   instead — the frontmatter block is carried verbatim and only the keys the caller supplies
+   are replaced — so both routes preserve untouched bytes, but by two different mechanisms:
+   a diff (reviewed, and refused if it does not apply) and a splice (immediate, backed up
+   nowhere on the update path). Prefer the proposal when a human should see the change.
 2. **Adopt list.** Adoption state gates which skills may receive proposals at all. An
    unadopted skill is invisible to the loop. The loop never widens its own permissions;
    adoption is always an explicit action by the owner of the library.
@@ -90,6 +99,13 @@ removes the one thing that makes it unsafe: **the autonomous overwrite**.
    generated body follows the language of the session that produced it. An existing skill
    body is **never** translated or rewritten into another language.
 
+   This extends to the **provenance marker on a rule line**. A rule written into a skill
+   carries `（来自 <date> · <kind>）`, and that marker follows the TARGET skill's language:
+   a rule proposed into an English skill gets `(from <date> · <kind>)`. Before 2026-12-02 the
+   marker was unconditional Chinese, so an English lesson landed in an English skill as
+   `- Always run \`skillctl lint\` … （来自 2026-12-02 · 有效做法）` — the sentence right, the
+   marker in the wrong script. Both forms are readable back by `parseRuleLine`.
+
 Upstream's Chinese-language `README.md` is kept unmodified: it documents upstream behaviour,
 and the fork's deltas live here.
 
@@ -98,6 +114,13 @@ and the fork's deltas live here.
 1. **已有技能只提案。** 回路只对自己**新建**的技能有写入权；对已经存在的技能，它只落一份
    可审查的 **unified diff**。这份 diff 以**文本补丁**方式应用，所以没被改动的 frontmatter
    在构造上就按字节原样保留；而且不批准那份具体 diff，就什么都不会落地。
+
+   **这条「按字节保留」的保证说的是提案路径。** 改已有文件还有另一条路：
+   `learn_skill_manage action=update`，而它在 2026-12-02 之前并不等价安全——它是整份重建，
+   会把自己重写的文件里的 `metadata:`、`disable-model-invocation:`、`learn-when:` 悄无声息地
+   丢掉。现在它改成拼接：frontmatter 那一段原样搬过来，只替换调用方真的给出的键。所以两条路
+   都保留未改动的字节，但机制不同：一条是 diff（被审查，打不上就拒），一条是拼接（立即生效，
+   更新路径上没有另外的备份）。希望有人先看到改动时，走提案。
 2. **采纳清单（adopt）。** 采纳状态决定一个技能能不能收到提案。未被采纳的技能对回路不可见。
    回路从不自己扩权；采纳永远由技能库的所有者显式做出。
 3. **侧边栏控制面板。** 一个真正的 DSH 侧边栏面板（通过插件自己的 remote face 走
@@ -106,6 +129,12 @@ and the fork's deltas live here.
 4. **语言中立。** 回路在英文会话和中文会话里都能工作。英文检测器是**加在**中文检测器**旁边**，
    不是替换它们；生成的正文跟随产生这条教训的会话所用语言。已经存在的技能正文**绝不**被翻译
    或改写成另一种语言。
+
+    这条也适用于**规则行上的来源标记**。写进技能的规则会带上 `（来自 <日期> · <类别>）`，
+    而这个标记跟随**目标技能**的语言：写进英文技能的规则得到 `(from <date> · <kind>)`。
+    2026-12-02 之前这个标记无条件是中文，于是一条英文教训落进英文技能后变成
+    `- Always run \`skillctl lint\` … （来自 2026-12-02 · 有效做法）`——句子是对的，标记却在
+    另一种文字里。两种形式 `parseRuleLine` 都读得回来。
 
 上游的中文 `README.md` 保持原样：它描述的是上游行为，本分支的增量写在这里。
 
@@ -230,7 +259,7 @@ All five are model-facing; all five are also reachable from the panel or the CLI
 | `learn` | The main verb. `action:` selects: `status`, `list`, `view`, `note`, `pending`, `history`, `undo`, `consolidate`, `pin`, `archive`, `organize`, `doctor`, `graph`, `restore-pending`, `drop-pending`. `note` is how a lesson is written. |
 | `learn_review` | Run (or `dry-run`) the after-the-fact review over the current session. **Proposes only** — it writes no skill file. |
 | `learn_curator` | The idle-maintenance pass: `status`, `run`, `pause`, `resume`. Archives only skills this loop created. |
-| `learn_skill_manage` | The create/read/update/delete/archive funnel for one skill. `create` makes a **new** skill; change an existing one with a proposal. |
+| `learn_skill_manage` | The create/read/update/delete/archive funnel for one skill. `create` makes a **new** skill. For an existing one, `update` rewrites it and **preserves any frontmatter key it was not given** (splice, verified byte-for-byte), while a **proposal** is the reviewed route; prefer the proposal when a human should approve the change. |
 | `learn_skills` | Retrieval over the library: `query` in, ranked skill rows out. |
 
 Targeting a skill: `learn action=note umbrella=<skill-name>` accepts any existing skill
@@ -241,6 +270,22 @@ name, not just the four built-in umbrellas. What happens then depends on consent
 - an **unadopted** skill — a candidate is returned, and nothing is collected;
 - a skill that **does not exist** — refused, and it points at `learn_skill_manage create`.
 
+**Deleting is a write too, and the same consent gates it.** `learn action=undo` and
+`consolidate` remove rule lines, so:
+
+- on a skill this loop **created**, or one the owner **adopted**, any rule may be withdrawn —
+  and the file's bytes are **backed up first** (an undo is not a reviewed diff, so the previous
+  bytes have to exist somewhere), with the backup path reported in the receipt;
+- on an **unadopted** skill, **only a rule this loop itself wrote** may be withdrawn (a rule
+  counts as the loop's when a ledger row records that exact rule id). Anything else is refused
+  with the code `not-loop-written`.
+
+Until 2026-12-02 that gate did not exist: `undo` on a hand-written, never-adopted skill
+deleted the rule and reported success, with no backup anywhere. "Invisible to the loop" has
+to cover deletions, or the adopt list only guards the writes that are easy to review. Note
+the one asymmetry: an **`adopt=true` archive** (see §8) is still an operator override that
+records no consent — it is reported as such rather than presented as adoption.
+
 ### 中文
 
 五个工具都是给模型用的；五个也都能从面板或命令行表面到达。
@@ -250,7 +295,7 @@ name, not just the four built-in umbrellas. What happens then depends on consent
 | `learn` | 主动词。`action:` 选择：`status`、`list`、`view`、`note`、`pending`、`history`、`undo`、`consolidate`、`pin`、`archive`、`organize`、`doctor`、`graph`、`restore-pending`、`drop-pending`。写教训用的是 `note`。 |
 | `learn_review` | 对当前会话跑一次（或 `dry-run`）事后审查。**只提案**——不写任何技能文件。 |
 | `learn_curator` | 闲置维护：`status`、`run`、`pause`、`resume`。只归档本回路自己创建的技能。 |
-| `learn_skill_manage` | 单个技能的创建/读取/更新/删除/归档漏斗。`create` 建的是**新**技能；改已有技能走提案。 |
+| `learn_skill_manage` | 单个技能的创建/读取/更新/删除/归档漏斗。`create` 建的是**新**技能。改已有技能时，`update` 会重写它，但**没给出的 frontmatter 键一律保留**（拼接，按字节验证过）；**提案**是被审查的那条路。希望有人先批准改动，就走提案。 |
 | `learn_skills` | 在库上检索：输入 `query`，输出排好序的技能行。 |
 
 点名技能：`learn action=note umbrella=<技能名>` 接受任意已存在的技能名，不限于四把内置伞。
@@ -260,6 +305,18 @@ name, not just the four built-in umbrellas. What happens then depends on consent
 - **已采纳的**用户技能——只提提案，批准之前不写任何东西；
 - **未采纳的**技能——只返回候选，不收集；
 - **不存在的**技能——拒绝，并指向 `learn_skill_manage create`。
+
+**删除也是写入，同样受同意约束。** `learn action=undo` 和 `consolidate` 都会删掉规则行，所以：
+
+- 对**本回路创建**的技能、或所有者**已采纳**的技能，任何规则都可以撤回——但会先**备份**
+  文件字节（撤回不是被审查的 diff，之前的字节必须存在于某处），回执里会给出备份路径；
+- 对**未采纳**的技能，**只有本回路自己写的规则**才能撤回（判定依据是账本里记着同一个
+  rule id）。其余一律拒绝，代码 `not-loop-written`。
+
+2026-12-02 之前没有这道闸：对手写、从未采纳的技能执行 `undo` 会把规则删掉并报告成功，
+而且哪里都没有备份。「对回路不可见」必须也覆盖删除，否则采纳清单只守住了容易审查的那部分
+写入。注意这里有一处不对称：`adopt=true` 的**归档**（见 §8）仍是操作者的越权开关，且不记录
+同意——它被如实报告为越权，而不是被说成采纳。
 
 ---
 
@@ -383,7 +440,7 @@ node scripts/client-check.mjs
 **The documented baseline on this machine (Linux, POSIX):**
 
 ```
-scripts/selftest.mjs     1616 total checks, exactly ONE failure
+scripts/selftest.mjs     1656 total checks, exactly ONE failure
 scripts/client-check.mjs 843/843 checks passed, all green
 ```
 
@@ -435,7 +492,7 @@ node scripts/client-check.mjs
 **本机（Linux / POSIX）记录在案的基线：**
 
 ```
-scripts/selftest.mjs     共 1616 条断言，恰好 1 条失败
+scripts/selftest.mjs     共 1656 条断言，恰好 1 条失败
 scripts/client-check.mjs 843/843 全绿
 ```
 
@@ -601,7 +658,7 @@ silently break an activation path no unit test covers.
 
 ### EN
 
-- **`selftest` is 1616 total with exactly ONE failure** — `case does not matter on a drive
+- **`selftest` is 1656 total with exactly ONE failure** — `case does not matter on a drive
   path`, the Windows drive-path assertion described in §7. Environmental, pre-existing,
   reproducible on pristine upstream. Documented as expected; not fixed, not weakened.
 - **`client-check` is 843/843.**
@@ -617,7 +674,7 @@ silently break an activation path no unit test covers.
 
 ### 中文
 
-- **`selftest` 共 1616 条，恰好 1 条失败**——`case does not matter on a drive path`，即 §7
+- **`selftest` 共 1656 条，恰好 1 条失败**——`case does not matter on a drive path`，即 §7
   描述的 Windows 盘符路径断言。属于环境差异、早已存在，在上游原版上也能复现。按「预期如此」
   记录；没有修，也没有削弱。
 - **`client-check` 是 843/843。**
