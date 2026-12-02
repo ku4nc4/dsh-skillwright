@@ -4136,8 +4136,9 @@ start('remote face — the five panel methods the sidebar calls');
   // `validateInvocation` rules, verbatim: a non-empty `id`; `service` a segment
   // (nonempty, no `#`); `namespace`/`method`/parameter `name`/`wire` matching
   // /^[A-Za-z0-9_$.-]+$/ and never `.`/`..`; one unique `wire` per invocation;
-  // a codec per parameter and for the result; and `src-json` is a codec that
-  // needs no `typeSymbol`.
+  // a codec per parameter and for the result (a strict codec needs a non-empty
+  // `typeSymbol` and a `create()` factory; `src-json` skips both). The CLIENT
+  // gateway's stricter rule is in the codec assertions below.
   const WIRE = /^[A-Za-z0-9_$.-]+$/;
   const segment = (value) => typeof value === 'string' && value.length > 0 && !value.includes('#');
   const wireName = (value) => typeof value === 'string' && value !== '.' && value !== '..' && WIRE.test(value);
@@ -4146,7 +4147,7 @@ start('remote face — the five panel methods the sidebar calls');
   eq('the exported descriptor table is the one it contributes', PANEL_INVOCATIONS, contribution.invocations);
   eq('the face contributes one package face', contribution.package, 'dsh-learn-fork');
   eq('as a host face', contribution.face, 'host');
-  sameList('with no generated schemas, because every codec is src-json', contribution.schemas, []);
+  sameList('with no generated schemas, because every codec is hand-written', contribution.schemas, []);
   sameList('and no reflected services to declare', contribution.model.services, []);
   eq('five endpoints, exactly as the plan names them', contribution.invocations.length, 5);
   sameList(
@@ -4176,9 +4177,33 @@ start('remote face — the five panel methods the sidebar calls');
         && new Set(wires).size === wires.length;
     }),
   );
+  // The codec is `strict`, not `src-json`. The host registry accepts BOTH — its
+  // `validateCodec` returns early for `src-json` — so a host-only test cannot tell
+  // them apart, and `src-json` passed this section for a whole task while making
+  // the browser half unmountable: `dsh-api-gateway`'s client `requireStrictInputs`
+  // throws `... field "name" has no strict codec` at `ctx.remote.$mount(...)`.
+  // The panel is a CLIENT consumer, so the client's rule is the binding one here.
+  // What the host registry actually requires of a strict codec, verbatim from
+  // `@deepseek-ai/dsh-typert-registry@0.2.3-alpha.3` `validateCodec`:
+  // a non-empty `typeSymbol` and a callable `create()` factory.
+  const SAMPLE = { ok: true, nested: { list: [1, 'two', null] } };
   check(
-    'every codec is src-json, so no generated type symbol is needed',
-    contribution.invocations.every((item) => item.result?.mode === 'src-json' && item.parameters.every((parameter) => parameter.codec?.mode === 'src-json')),
+    'every codec is strict, because the client gateway refuses anything else',
+    contribution.invocations.every(
+      (item) => item.result?.mode === 'strict' && item.parameters.every((parameter) => parameter.codec?.mode === 'strict'),
+    ),
+  );
+  // `typeof codec.create === 'function'` is checked BEFORE it is called: a `src-json`
+  // codec has no factory, and a check that calls it first would die with a TypeError
+  // instead of naming the drift.
+  const everyCodec = (visit) => contribution.invocations.every((item) => [item.result, ...item.parameters.map((parameter) => parameter.codec)].every(visit));
+  check(
+    'each codec carries the typeSymbol and create() the registry validates',
+    everyCodec((codec) => typeof codec?.typeSymbol === 'string' && codec.typeSymbol.length > 0 && typeof codec?.create === 'function'),
+  );
+  check(
+    'and the codec parses as identity, because the payloads are already plain JSON',
+    everyCodec((codec) => typeof codec?.create === 'function' && codec.create().parse(SAMPLE) === SAMPLE),
   );
   check('every receiver is direct', contribution.invocations.every((item) => item.invocation.kind === 'direct'));
   eq('the descriptor table is frozen', Object.isFrozen(contribution.invocations), true);

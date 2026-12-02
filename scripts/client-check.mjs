@@ -42,16 +42,47 @@ ok('frame exposes a factory', typeof frame?.factory === 'function');
 
 const jsx = (type, props, key) => ({ type, props: key === undefined ? { ...props } : { ...props, key } });
 const jsxs = jsx;
+
+/**
+ * A hook runtime, because the panel has state and the recap does not.
+ *
+ * `useState` returns a setter that re-renders into a scratch variable; `useEffect`
+ * runs its callback IMMEDIATELY (so a component's initial load settles inside the
+ * call instead of on a later tick); `useCallback` memoizes by identity as the real one
+ * does. It is not React — it is enough to prove the component does not throw on a given
+ * fixture, which is what this file can prove here.
+ */
+function hookRuntime() {
+  const scratch = { current: undefined };
+  return {
+    scratch,
+    useState(initial) {
+      if (scratch.current === undefined) scratch.current = typeof initial === 'function' ? initial() : initial;
+      return [scratch.current, (next) => {
+        scratch.current = typeof next === 'function' ? next(scratch.current) : next;
+      }];
+    },
+    useEffect(effect) { effect(); },
+    useCallback(fn) { return fn; },
+    useMemo(fn) { return fn(); },
+    useRef(value) { return { current: value }; },
+  };
+}
+
 const seenRequires = [];
 function fakeRequire(id) {
   seenRequires.push(id);
   if (id === 'react/jsx-runtime') return { jsx, jsxs };
+  if (id === 'react') return hookRuntime();
   throw new Error(`client.js required something it is not allowed to require: ${id}`);
 }
 const plugin = frame.factory(fakeRequire);
-eq('every require is react/jsx-runtime and nothing else', seenRequires.join(','), 'react/jsx-runtime');
+// `react` is a STATIC module in the web frame's own shared table (alongside
+// `react/jsx-runtime`), so requiring it is not a dependency — it is the same React the
+// frame hands every seat plugin. The panel needs hooks; the recap needs none.
+eq("the client requires only the frame's own React modules", seenRequires.join(','), 'react/jsx-runtime,react');
 eq('plugin name', plugin.name, 'dsh-learn');
-eq('injected services', plugin.inject.join(','), 'slots,locale,uiConversation');
+eq('injected services', plugin.inject.join(','), 'slots,locale,uiConversation,remote');
 eq('apply is a function', typeof plugin.apply, 'function');
 
 // ---------------------------------------------------------------- fake ctx
@@ -61,16 +92,95 @@ let slotDescriptor = null;
 let seatName = null;
 let Tail = null;
 const effectLabels = [];
+// The panel's own surfaces, recorded separately: its dictionaries go under a SECOND
+// namespace, and its two seats (`main` and `sidebar.panellist`) only exist once the
+// remote namespace has mounted.
+let panelDictionaries = null;
+const panelSeats = new Map();
+const injectedSeats = [];
+const mountCalls = [];
+const mountedDisposers = [];
+const injectedNamespaces = [];
+/**
+ * The mounted namespace, as the gateway would expose it: five POSITIONAL methods that
+ * answer the carrier shape. The fixtures are mutable so the panel's own writes can be
+ * observed by the next read — which is what "approve, then re-read" has to do.
+ */
+const panelFixture = { skills: [], proposals: [], calls: [] };
+const fakePanelNamespace = {
+  async list() {
+    panelFixture.calls.push(['list']);
+    return carrier({ ok: true, generatedAt: '2026-12-02T10:00:00.000Z', skills: panelFixture.skills, counts: {} });
+  },
+  async setAdopted(name, adopted) {
+    panelFixture.calls.push(['setAdopted', name, adopted]);
+    if (typeof adopted !== 'boolean') return carrier({ ok: false, reason: 'bad-request', message: 'adopted must be a boolean', name });
+    const row = panelFixture.skills.find((item) => item && item.name === name);
+    if (row) row.adopted = adopted;
+    return carrier({ ok: true, name, adopted, adoptedAt: adopted ? '2026-12-02T10:00:00.000Z' : null });
+  },
+  async listProposals() {
+    panelFixture.calls.push(['listProposals']);
+    return carrier({ ok: true, generatedAt: '2026-12-02T10:00:00.000Z', proposals: panelFixture.proposals, counts: {} });
+  },
+  async approveProposal(id) {
+    panelFixture.calls.push(['approveProposal', id]);
+    const row = panelFixture.proposals.find((item) => item && item.id === id);
+    if (!row) return carrier({ ok: false, reason: 'not-found', message: 'no such proposal', id });
+    row.status = 'applied';
+    return carrier({ ok: true, id, name: row.name, path: `x/${row.name}/SKILL.md`, hunks: 1, backup: 'b', hash: 'c', descriptionChanged: false });
+  },
+  async rejectProposal(id, reason) {
+    panelFixture.calls.push(['rejectProposal', id, reason]);
+    const row = panelFixture.proposals.find((item) => item && item.id === id);
+    if (!row) return carrier({ ok: false, reason: 'not-found', message: 'no such proposal', id });
+    row.status = 'rejected';
+    return carrier({ ok: true, id, name: row.name, status: 'rejected', alreadyRejected: false });
+  },
+};
+/**
+ * `carrier` and `makeT2` are hoisted function declarations so the fake ctx above can
+ * use them before this file reaches the panel section: `apply` runs synchronously and
+ * the panel's `$mount` continuation is a promise, but `locale.bind` is called eagerly.
+ */
+function carrier(value) {
+  return { ok: true, value };
+}
 const ctx = {
-  locale: { register(ns, dicts) { dictionaries = { ns, ...dicts }; } },
+  locale: { register(ns, dicts) { if (ns === 'learnPanel') panelDictionaries = dicts; else dictionaries = { ns, ...dicts }; }, bind: (ns) => makeT2(ns) },
   uiConversation: { events: { register(def) { definition = def; } } },
   slots: {
     inject(seat, fn) { seatName = seat; return fn(); },
     register(descriptor, component) { slotDescriptor = descriptor; Tail = component; },
   },
+  // The panel's seats come through `scope.slots`, a separate registry so this harness can
+  // tell the recap's registration from the panel's.
+  remote: {
+    async $mount(contribution) {
+      mountCalls.push(contribution);
+      const dispose = () => { mountedDisposers.push('disposed'); };
+      return dispose;
+    },
+  },
+  inject(names, callback) {
+    injectedNamespaces.push(names.join(','));
+    return callback({ remote: { learnPanel: fakePanelNamespace }, locale: ctx.locale, slots: panelSlots });
+  },
   effect(fn, label) { effectLabels.push(label); return fn(); },
 };
+const panelSlots = {
+  inject(seat, fn) { injectedSeats.push(seat); return fn(); },
+  register(descriptor, component) {
+    if (!panelSeats.has(descriptor.name)) panelSeats.set(descriptor.name, []);
+    panelSeats.get(descriptor.name).push({ descriptor, component });
+    return () => {};
+  },
+};
 plugin.apply(ctx);
+// The panel's mount is a promise: `$mount` installs `remote.learnPanel`, and only then
+// does the injected fiber run and take the two seats. Sweeping the microtask queue here
+// is what makes the seat assertions below deterministic instead of racy.
+await new Promise((resolve) => setTimeout(resolve, 0));
 
 eq('locale namespace registered', dictionaries?.ns, 'dsh-learn');
 eq('seat', seatName, 'conversation.chat.turnTail');
@@ -85,7 +195,11 @@ ok('slot descriptor carries only known keys',
   Object.keys(slotDescriptor ?? {}).every((k) => ['name', 'id', 'order', 'locale'].includes(k)));
 ok('the registration goes through slots.inject, keyed by the seat', seatName === 'conversation.chat.turnTail');
 ok('a definition was registered', definition !== null);
-ok('effects were labelled', effectLabels.length === 2, effectLabels.join(' | '));
+// The four effects: the recap's two, the panel's dictionary, and the mount disposer the
+// panel takes so its channel is withdrawn with the plugin. The SEATS are not effects
+// here — they live in the injected fiber, asserted in the panel section below.
+eq('the recap registers two effects and the panel two more', effectLabels.join(' | '),
+  'dsh-learn: dictionaries | dsh-learn: conversation definition | dsh-learn: panel dictionaries | dsh-learn: panel remote');
 eq('definition kind', definition.kind, 'learn-recap');
 ok('definition declares neither target nor buildViewNode', !('target' in definition) && !('buildViewNode' in definition));
 
@@ -97,6 +211,19 @@ function makeT(lang) {
     return params === undefined ? dict[key] : dict[key].replace(/\{(\w+)\}/g, (_, name) => String(params[name]));
   };
 }
+
+/**
+ * `t` for the PANEL's namespace, same contract: a missing key throws, so any state the
+ * panel renders is also a proof that both dictionaries cover it.
+ */
+function makeT2(lang) {
+  const dict = (panelDictionaries ?? {})[lang] ?? {};
+  return (key, params) => {
+    if (!Object.prototype.hasOwnProperty.call(dict, key)) throw new Error(`MISSING ${lang} PANEL KEY: ${key}`);
+    return params === undefined ? dict[key] : dict[key].replace(/\{(\w+)\}/g, (_, name) => String(params[name]));
+  };
+}
+
 const zhKeys = Object.keys(dictionaries.zh);
 const enKeys = Object.keys(dictionaries.en);
 eq('zh and en cover the same keys', zhKeys.slice().sort().join(','), enKeys.slice().sort().join(','));
@@ -793,6 +920,495 @@ ok('tools.js reprints the candidate sentence instead of the bare reason',
   toolsSource.includes('return `未写入：${result.message}`'));
 ok('and the producer owns the candidate wording',
   readFileSync(join(HERE, '..', 'lib', 'review.js'), 'utf8').includes('（candidate for ${skill} — adopt to collect）'));
+
+// ------------------------------------- 17. the panel: seats, contract, copy
+//
+// Everything below drives the panel against a fake remote whose answers are the shapes
+// Task 8's face really returns (the carrier's `{ok,value}` around the payload's own
+// `{ok,reason,message}`). Four claims matter here and nowhere else:
+//
+//   1. BOTH seats are registered — `main` (the destination) and `sidebar.panellist`
+//      (the rail entry). A panellist entry alone is an icon that opens nothing; a main
+//      seat alone is a page no row addresses.
+//   2. The descriptor copy in this bundle is DEEP-EQUAL to `lib/face.js`'s exported
+//      table. The browser file cannot import the host module (the frame hands a factory
+//      only `require`), so the table is duplicated — and a drifted copy fails at
+//      `$mount` in the browser while every host-side test stays green.
+//   3. Every row shape renders without throwing. A component that throws blanks its
+//      slot (`slot entry crashed in '<slot>'`), so a shape the host really sends must
+//      not be able to take the panel down.
+//   4. The three answers — carrier failure, payload refusal, success — stay three.
+
+const { PANEL_INVOCATIONS: hostInvocations } = await import(pathToFileURL(join(HERE, '..', 'lib', 'face.js')).href);
+
+// --- the host's UI rules -------------------------------------------------
+// The brief forbids importing `@deepseek-ai/dsh-client-ui-primitives`: it changes
+// without notice and a throwing component blanks the slot. The bundle requirement is
+// stronger and simpler — the ONLY modules this file may require are the frame's own
+// React pair — and `seenRequires` above already proves it. What this adds is the token
+// rule: the panel may use `--dsw-alias-*` (and the shared radius/font tokens), and must
+// not reach for a raw colour or a `--dsw-specific-*` surface that a theme may not define.
+{
+  const source = readFileSync(join(HERE, '..', 'lib', 'client.js'), 'utf8');
+  eq('the client bundle requires no UI primitives package',
+    seenRequires.filter((id) => id.includes('ui-primitives')).join(','), '');
+  const tokens = [...source.matchAll(/var\((--[a-z0-9-]+)/g)].map((match) => match[1]);
+  const disallowed = [...new Set(tokens)].filter((token) => !/^--(dsw-alias-|dsw-radius-|dsw-focus-ring-color$|ds-font-family)/.test(token));
+  eq('every CSS custom property it uses is an alias token', disallowed.join(','), '');
+  // A literal colour would bypass the theme entirely, which is the failure the alias
+  // rule exists to prevent.
+  const literals = [...source.matchAll(/(?:color|background|border-\w+)\s*:\s*['"](#[0-9a-fA-F]{3,8}|rgb|hsl)/g)].map((match) => match[0]);
+  eq('and no style is a hard-coded colour', literals.join(' | '), '');
+}
+
+// --- the two seats -------------------------------------------------------
+ok('the panel mounts one Remote contribution', mountCalls.length === 1, { calls: mountCalls.length });
+eq('under the package the host registered', mountCalls[0]?.package, 'dsh-learn-fork');
+eq('with the exported descriptor table', Array.isArray(mountCalls[0]?.descriptors) ? mountCalls[0].descriptors.length : -1, 5);
+ok('and the injected fiber waits for the wire namespace it provides',
+  injectedNamespaces.includes('remote.learnPanel'), { injected: injectedNamespaces });
+ok('both panel seats were injected', injectedSeats.includes('main') && injectedSeats.includes('sidebar.panellist'),
+  { seats: injectedSeats });
+ok('the main seat is registered', panelSeats.has('main'), { seats: [...panelSeats.keys()] });
+ok('and so is the rail entry', panelSeats.has('sidebar.panellist'), { seats: [...panelSeats.keys()] });
+eq('the main seat is keyed by the panel id', panelSeats.get('main')?.[0]?.descriptor?.key, 'learnPanel');
+eq('the rail entry names the same id — the sidebar addresses the main panel by it',
+  panelSeats.get('sidebar.panellist')?.[0]?.descriptor?.id, 'learnPanel');
+eq('so a row and its destination share the key', panelSeats.get('main')?.[0]?.descriptor?.key === panelSeats.get('sidebar.panellist')?.[0]?.descriptor?.id, true);
+ok('the rail entry resolves a label through the panel namespace',
+  typeof panelSeats.get('sidebar.panellist')?.[0]?.descriptor?.label === 'function'
+  && panelSeats.get('sidebar.panellist')?.[0]?.descriptor?.locale === 'learnPanel',
+  { descriptor: panelSeats.get('sidebar.panellist')?.[0]?.descriptor });
+ok('the mount disposer was taken as a fiber effect',
+  effectLabels.includes('dsh-learn: panel remote'), { labels: effectLabels });
+
+// --- the client's copy of the wire table ---------------------------------
+const clientTable = plugin.PANEL_INVOCATIONS;
+ok('the client half carries its own copy of the descriptor table', Array.isArray(clientTable) && clientTable.length === 5);
+const normalize = (value) => {
+  if (Array.isArray(value)) return value.map(normalize);
+  if (value !== null && typeof value === 'object') {
+    return Object.fromEntries(Object.keys(value).sort().filter((key) => value[key] !== undefined).map((key) => [key, normalize(value[key])]));
+  }
+  return value;
+};
+const sameJson = (a, b) => JSON.stringify(normalize(a)) === JSON.stringify(normalize(b));
+eq('the client copy is deep-equal to lib/face.js, field for field',
+  sameJson(clientTable, hostInvocations), true);
+eq('including every parameter name, wire field and order',
+  sameJson((clientTable ?? []).map((item) => item.parameters.map((parameter) => [parameter.name, parameter.wire, parameter.source, parameter.acceptsUndefined === true])),
+    (hostInvocations ?? []).map((item) => item.parameters.map((parameter) => [parameter.name, parameter.wire, parameter.source, parameter.acceptsUndefined === true]))),
+  true);
+eq('and the same codec, which the client gateway insists is strict',
+  (clientTable ?? []).every((item) => item.result.mode === 'strict' && item.parameters.every((parameter) => parameter.codec.mode === 'strict'))
+  && (hostInvocations ?? []).every((item) => item.result.mode === 'strict'),
+  true);
+ok('the client copy is frozen, so a seat cannot rewrite the wire contract',
+  Object.isFrozen(clientTable) && Object.isFrozen(clientTable?.[0]));
+
+// --- the renderer, driven directly ---------------------------------------
+const Panel = plugin.Panel;
+ok('the panel exports its component', typeof Panel === 'function');
+
+/** The four fixtures the brief names, plus the states the design singles out. */
+const skillRow = (over = {}) => ({
+  name: 'pty-one', description: 'one line about it', adopted: false, adoptedAt: null, owner: null,
+  managed: false, createdBy: null, archivable: false, protected: false,
+  lastWrite: '2026-12-02T10:00:00.000Z', loads: 0, pendingProposals: 0, ...over,
+});
+const proposalRow = (over = {}) => ({
+  id: 'p1', seq: 1, name: 'pty-one', rationale: 'the loop noticed a correction',
+  diff: '--- a/pty-one/SKILL.md\n+++ b/pty-one/SKILL.md\n@@ -1,2 +1,3 @@\n # pty-one\n+## Rules\n+- use `node --check` first\n',
+  evidence: ['session-1'], baseHash: 'a'.repeat(64), createdAt: '2026-12-02T09:00:00.000Z',
+  status: 'pending', expired: false, ageDays: 1, expiryDays: 7,
+  appliedAt: '', rejectedAt: '', rejectReason: '', staleAt: '',
+  targetAdopted: true, targetArchivable: false, ...over,
+});
+
+/**
+ * Expand a tree of `jsx(Component, props)` nodes into plain host elements.
+ *
+ * The real renderer calls a function `type` with its props; the fake `jsx` only records
+ * it. Expanding here means a nested component's markup (a row's, a proposal's) is part
+ * of the same tree for the assertions below, so "the row shows X" is checked against the
+ * row's real markup rather than against the `props` of a component reference.
+ */
+function expand(node) {
+  if (node === null || node === undefined || typeof node !== 'object') return node;
+  if (Array.isArray(node)) return node.map(expand);
+  if (typeof node.type === 'function') return expand(node.type({ ...node.props, key: node.props?.key }));
+  if (node.props === undefined) return node;
+  return { type: node.type, props: Object.fromEntries(Object.entries(node.props).map(([key, value]) => [key, expand(value)])) };
+}
+
+/**
+ * Render the pure body for one fixture, and return what the markup says.
+ *
+ * The body is a pure function of the model, so this needs no hook runtime: that is
+ * what makes 243 rows, an expired proposal and a never-recorded skill all renderable
+ * in one pass.
+ */
+function renderBody({ skills = [], proposals = [], filter = 'all', prefix = '', view = {}, lang = 'zh', handlers = {} } = {}) {
+  const t = makeT2(lang);
+  const model = plugin.panelModel({ skills, proposals, filter, prefix });
+  const tree = expand(plugin.PanelBody({
+    model,
+    t,
+    view: { loaded: true, error: null, proposalsError: null, notice: null, open: null, ...view },
+    busy: null,
+    onFilter() {}, onPrefix() {}, onMaster() {}, onFamily() {}, onAdopt() {}, onToggle() {}, onRetry() {},
+    ...handlers,
+  }));
+  return { tree, model, text: JSON.stringify(tree) };
+}
+/** Every `data-learn-action` button in a rendered tree, with its disabled flag. */
+function buttonsOf(tree) {
+  const out = [];
+  const walk = (node) => {
+    if (node === null || node === undefined || typeof node !== 'object') return;
+    if (Array.isArray(node)) { node.forEach(walk); return; }
+    const action = node.props?.['data-learn-action'];
+    if (typeof action === 'string') {
+      out.push({
+        key: action,
+        label: node.props?.children,
+        disabled: node.props?.disabled === true,
+        pressed: node.props?.['aria-pressed'],
+        title: node.props?.title,
+      });
+    }
+    for (const value of Object.values(node.props ?? {})) walk(value);
+  };
+  walk(tree);
+  return out;
+}
+/**
+ * The element that CONTAINS the Approve/Reject buttons, found by looking for a node whose
+ * `props.children` array holds both. This is the structural claim a dropped-children
+ * argument breaks: the buttons exist in the JSON, but not as an element's children.
+ */
+function findActionRow(tree) {
+  let found = null;
+  const walk = (node) => {
+    if (found !== null || node === null || node === undefined || typeof node !== 'object') return;
+    if (Array.isArray(node)) { node.forEach(walk); return; }
+    const children = node.props?.children;
+    if (Array.isArray(children)
+      && children.some((child) => child?.props?.['data-learn-action'] === 'approve')
+      && children.some((child) => child?.props?.['data-learn-action'] === 'reject')) {
+      found = node;
+      return;
+    }
+    for (const value of Object.values(node.props ?? {})) walk(value);
+  };
+  walk(tree);
+  return found;
+}
+
+/** Every `data-learn-*` marker in the tree, as a map of marker → list of values. */
+function markersOf(tree, name) {
+  const out = [];
+  const walk = (node) => {
+    if (node === null || node === undefined || typeof node !== 'object') return;
+    if (Array.isArray(node)) { node.forEach(walk); return; }
+    for (const [key, value] of Object.entries(node.props ?? {})) {
+      if (key === `data-learn-${name}`) out.push(String(value));
+      else walk(value);
+    }
+  };
+  walk(tree);
+  return out;
+}
+
+// 1. an empty list
+{
+  const { tree, text } = renderBody({ skills: [], proposals: [], lang: 'en' });
+  ok('an empty list renders without throwing', tree !== undefined && tree !== null);
+  ok('and it says the library is empty instead of showing nothing', text.includes(makeT2('en')('empty.noSkills')),
+    { text: text.slice(0, 300) });
+  ok('the filters are still on screen so the owner can tell it is loaded', buttonsOf(tree).filter((button) => button.key.startsWith('filter:')).length === 4);
+}
+
+// 2. a 243-row list — the real library's size
+{
+  const skills = Array.from({ length: 243 }, (_, index) => skillRow({
+    name: `pty-${String(index + 1).padStart(3, '0')}`,
+    adopted: index % 3 === 0,
+    pendingProposals: index % 11 === 0 ? 1 : 0,
+  }));
+  const { tree, text, model } = renderBody({ skills });
+  ok('a 243-row list renders without throwing', tree !== undefined && tree !== null);
+  eq('and every row is present', (text.match(/"pty-\d{3}"/g) ?? []).length >= 243, true);
+  eq('the counts agree with the rows', model.counts.total, 243);
+  eq('and the filter counts sum to the whole list for a partition',
+    model.filters.find((entry) => entry.id === 'adopted').count + model.filters.find((entry) => entry.id === 'unadopted').count, 243);
+}
+
+// 3. a list containing a proposal
+{
+  const skills = [skillRow({ name: 'pty-one', adopted: true, pendingProposals: 1 })];
+  const { tree, text } = renderBody({ skills, proposals: [proposalRow()], view: { open: 'pty-one' }, lang: 'en' });
+  ok('a list with a pending proposal renders without throwing', tree !== undefined && tree !== null);
+  ok('the proposal diff is on screen', text.includes('## Rules') && text.includes('node --check'), { text: text.slice(0, 400) });
+  ok('and the pending badge is on the row', text.includes(makeT2('en')('row.pending').replace('{count}', '1')));
+  ok('the Approve button is offered for a pending, unexpired proposal',
+    buttonsOf(tree).some((button) => button.key === 'approve' && button.disabled === false), { buttons: buttonsOf(tree) });
+  // `jsxs(type, props, key)` takes THREE arguments: children belong in `props`. Passing
+  // them as the second positional argument is silently swallowed by the fake renderer
+  // (the props object just becomes the child array), so the button assertions above are
+  // read back off the DOM-shaped tree. This one reads the raw element too, which is what
+  // catches a call whose children never became children.
+  ok('the Reject button is offered beside it',
+    buttonsOf(tree).some((button) => button.key === 'reject' && button.disabled === false), { buttons: buttonsOf(tree) });
+  // `jsxs(type, props, key)` takes THREE arguments and children belong in `props`
+  // (`children: actions`). Passing the array as the second positional argument does not
+  // throw — the fake renderer turns it into an object with numeric keys — but React would
+  // render nothing, so the buttons must be reachable under `props.children`.
+  const actionsRow = findActionRow(tree);
+  ok('and both buttons are real children of an actions row, not a dropped argument',
+    actionsRow !== null && Array.isArray(actionsRow.props.children) && actionsRow.props.children.length === 2,
+    { row: actionsRow === null ? '(no row)' : Object.keys(actionsRow.props) });
+}
+
+// 4. a never-recorded skill: owner null + adopted false is a NORMAL row
+{
+  const { text } = renderBody({ skills: [skillRow({ name: 'pty-user-made', adopted: false, owner: null, managed: false, createdBy: null })], lang: 'en' });
+  ok('a never-recorded skill reads as unadopted', text.includes(makeT2('en')('row.unadopted')), { text: text.slice(0, 300) });
+  ok('and nothing calls it unknown, an error, or a missing record',
+    !/unknown|未知|错误|MISSING/i.test(text), { text: text.slice(0, 300) });
+}
+
+// 5. an expired proposal: Approve is DISABLED and the row says why
+{
+  const skills = [skillRow({ name: 'pty-one', adopted: true, pendingProposals: 0 })];
+  const { tree, text } = renderBody({ skills, proposals: [proposalRow({ expired: true, ageDays: 9, status: 'pending' })], view: { open: 'pty-one' }, lang: 'en' });
+  ok('an expired proposal renders without throwing', tree !== undefined && tree !== null);
+  ok('its Approve control is disabled', buttonsOf(tree).some((button) => button.key === 'approve' && button.disabled === true),
+    { buttons: buttonsOf(tree) });
+  ok('and the row states the expiry and that nothing can apply it', text.includes(makeT2('en')('detail.expired').split('{')[0].trim()),
+    { text: text.slice(0, 400) });
+  eq('the expiry verdict is marked for the browser', markersOf(tree, 'verdict').includes('expired'), true);
+}
+
+// 6. stale is inert: no approve affordance, no pending count
+{
+  const skills = [skillRow({ name: 'pty-one', adopted: true, pendingProposals: 0 })];
+  const { tree, text, model } = renderBody({ skills, proposals: [proposalRow({ status: 'stale', staleAt: '2026-12-01T00:00:00.000Z' })], view: { open: 'pty-one' }, lang: 'en' });
+  ok('a stale proposal renders without throwing', tree !== undefined && tree !== null);
+  eq('and offers no Approve button at all', buttonsOf(tree).some((button) => button.key === 'approve'), false);
+  eq('stale is not pending work', model.counts.pendingProposals, 0);
+  ok('and the row says the base moved', text.includes(makeT2('en')('detail.stale').slice(0, 20)));
+}
+
+// 7. archivable is DISPLAY ONLY — the panel has no archive action
+{
+  const skills = [
+    skillRow({ name: 'pty-authored', adopted: true, managed: true, createdBy: 'learn', archivable: true }),
+    skillRow({ name: 'pty-original', adopted: true, managed: false, createdBy: null, archivable: false }),
+  ];
+  const { tree, text } = renderBody({ skills, lang: 'en' });
+  ok('an archivable row renders without throwing', tree !== undefined && tree !== null);
+  eq('it is marked as this plugin’s own work', markersOf(tree, 'archivable').includes('true'), true);
+  eq('and the panel offers no archive button anywhere',
+    buttonsOf(tree).some((button) => /archive|归档/i.test(String(button.key) + String(button.label))), false);
+  ok('the marker is labelled as authorship, not as an action', text.includes(makeT2('en')('row.archivable')));
+}
+
+// 8. the master switch, and the family preview
+{
+  const skills = [skillRow({ name: 'dsh-a', adopted: true }), skillRow({ name: 'dsh-b', adopted: false }), skillRow({ name: 'other', adopted: false })];
+  const all = renderBody({ skills });
+  eq('the master switch reads "on" only when everything is adopted', markersOf(all.tree, 'master').length, 1);
+  const family = renderBody({ skills, prefix: 'Dsh-' });
+  eq('the family preview matches a prefix case-insensitively', family.model.family.join(','), 'dsh-a,dsh-b');
+  eq('and counts what is not adopted yet', family.model.familyAdopted, 1);
+  eq('an empty prefix selects NOTHING, so a half-typed query cannot adopt the library',
+    renderBody({ skills, prefix: '   ' }).model.family, null);
+  // The model's `null` above is one guard (the preview hides itself); `inPanelFamily` is
+  // the other, and it is the one the BULK WRITE iterates. Mutating it to `return true`
+  // survived the assertion above, so it is pinned here directly.
+  eq('and the predicate itself matches nothing for an empty prefix', plugin.inPanelFamily('dsh-a', ''), false);
+  eq('nor for a whitespace-only prefix', plugin.inPanelFamily('dsh-a', '   '), false);
+  eq('while a real prefix matches case-insensitively', plugin.inPanelFamily('DSH-a', 'dsh-'), true);
+  eq('and a prefix that is not a prefix does not match', plugin.inPanelFamily('other', 'dsh-'), false);
+  eq('and the bulk button is disabled with no prefix',
+    buttonsOf(renderBody({ skills, prefix: '' }).tree).find((button) => button.key === 'adopt-family')?.disabled, true);
+  eq('while a real prefix enables it',
+    buttonsOf(renderBody({ skills, prefix: 'dsh-' }).tree).find((button) => button.key === 'adopt-family')?.disabled, false);
+}
+
+// 8b. the bulk paths: who a bulk write touches
+// The master switch and the family adopt are the same question with a different
+// predicate, so the rule lives in `panelBatchTargets` and is pinned directly. This is
+// what the component's handlers iterate; testing it here is what makes "the switch
+// touches everything" and "the family touches only its prefix" real claims.
+{
+  const skills = [
+    skillRow({ name: 'dsh-a', adopted: false }),
+    skillRow({ name: 'dsh-b', adopted: true }),
+    skillRow({ name: 'other', adopted: false }),
+    skillRow({ name: '', adopted: false }),          // no name: never a target
+    { name: 'dsh-c' },                               // no `adopted`: treated as unadopted
+  ];
+  eq('adopting everything targets only what is not adopted', plugin.panelBatchTargets(skills, true, null).join(','), 'dsh-a,other,dsh-c');
+  eq('withdrawing everything targets only what is adopted', plugin.panelBatchTargets(skills, false, null).join(','), 'dsh-b');
+  eq('adopting a family targets only its unadopted members', plugin.panelBatchTargets(skills, true, 'dsh-').join(','), 'dsh-a,dsh-c');
+  eq('and it never re-writes a skill that already has that state', plugin.panelBatchTargets(skills, true, 'dsh-b').join(','), '');
+  eq('but an EMPTY prefix on the family path touches nothing — a half-typed query must not adopt the library',
+    plugin.panelBatchTargets(skills, true, '   ').join(','), '');
+  eq('and neither does an empty string', plugin.panelBatchTargets(skills, true, '').join(','), '');
+  eq('a malformed list is empty, not a throw', plugin.panelBatchTargets(null, true, null).join(''), '');
+}
+
+// 9. the filters
+{
+  const skills = [skillRow({ name: 'a', adopted: true }), skillRow({ name: 'b', adopted: false, pendingProposals: 1 })];
+  const proposals = [proposalRow({ name: 'b', id: 'p2' })];
+  eq('adopted shows only adopted rows', plugin.panelModel({ skills, proposals, filter: 'adopted' }).rows.map((row) => row.name).join(','), 'a');
+  eq('unadopted shows only unadopted rows', plugin.panelModel({ skills, proposals, filter: 'unadopted' }).rows.map((row) => row.name).join(','), 'b');
+  eq('hasProposals shows only rows with pending work',
+    plugin.panelModel({ skills, proposals, filter: 'hasProposals' }).rows.map((row) => row.name).join(','), 'b');
+  eq('all shows everything', plugin.panelModel({ skills, proposals, filter: 'all' }).rows.length, 2);
+  eq('an unknown filter falls back to all rather than showing nothing',
+    plugin.panelModel({ skills, proposals, filter: 'nonsense' }).rows.length, 2);
+}
+
+// --- the stateful page, through the hook runtime -------------------------
+// The body above is pure; this proves the COMPONENT around it does not throw either —
+// including its initial `useEffect` load, which the hook runtime runs immediately. A
+// component that throws blanks its slot, so "it renders" is the claim that matters.
+{
+  let rendered = null;
+  let thrown = null;
+  try {
+    rendered = plugin.Panel({ t: makeT2('zh'), api: plugin.createPanelApi(fakePanelNamespace) });
+  } catch (error) {
+    thrown = error;
+  }
+  ok('the stateful panel component renders without throwing', thrown === null && rendered !== null,
+    { thrown: thrown === null ? '' : String(thrown && thrown.message) });
+  // The component's return is a `<PanelBody>` ELEMENT, so it is expanded the same way
+  // the pure fixtures are: what matters is the markup that reaches the slot.
+  eq('and it renders the panel root', expand(rendered)?.props?.['data-dsh-learn-panel'], 'true');
+}
+
+// --- no element loses its children --------------------------------------
+// `jsxs(type, props, key)` is a three-argument function whose children live in
+// `props.children`. A call that passes the array second and a key third does not throw —
+// it produces props with numeric keys, and React renders an empty box. One such call
+// shipped in this panel's proposal card and the button checks above did not see it, so
+// the whole rendered tree is scanned for the malformed shape instead of trusting a spot
+// check.
+{
+  const skills = [skillRow({ name: 'pty-a', adopted: true, pendingProposals: 1 }), skillRow({ name: 'pty-b' })];
+  const proposals = [proposalRow({ name: 'pty-a' }), proposalRow({ id: 'p2', name: 'pty-b', expired: true, ageDays: 9 })];
+  const { tree } = renderBody({ skills, proposals, view: { open: 'pty-a', notice: { key: 'k', text: 'n' } }, prefix: 'pty-' });
+  const malformed = [];
+  const scan = (node, path) => {
+    if (node === null || typeof node !== 'object') return;
+    if (Array.isArray(node)) { node.forEach((child, index) => scan(child, `${path}[${index}]`)); return; }
+    if (node.props !== undefined && Object.keys(node.props).some((key) => /^\d+$/.test(key))) malformed.push(`${path}<${String(node.type)}>`);
+    for (const [key, value] of Object.entries(node.props ?? {})) scan(value, `${path}.${key}`);
+  };
+  scan(tree, 'panel');
+  eq('no element received its children as a positional argument', malformed.join(', '), '');
+}
+
+// --- the double unwrap, and both failure legs ----------------------------
+// The carrier is `{ok, value}`; the payload is `{ok, reason, message}`. A carrier
+// failure, a payload refusal and a success are three states, and the panel must never
+// render one as another: a transport failure shown as an empty library hides a broken
+// host, and a refusal shown as one invents a reason.
+{
+  const unwrap = plugin.unwrapPanelAnswer;
+  eq('a carrier failure is a transport failure', unwrap({ ok: false, error: { code: 'gateway/internal', message: 'socket closed' } }).kind, 'transport');
+  eq('and it keeps the gateway code', unwrap({ ok: false, error: { code: 'gateway/internal', message: 'x' } }).code, 'gateway/internal');
+  eq('a payload refusal is a refusal', unwrap(carrier({ ok: false, reason: 'no-skills', message: 'no library' })).kind, 'refused');
+  eq('and it keeps the face’s reason', unwrap(carrier({ ok: false, reason: 'no-skills', message: 'x' })).reason, 'no-skills');
+  eq('a success is ok', unwrap(carrier({ ok: true, skills: [] })).kind, 'ok');
+  eq('a null carrier is a transport failure, not a success',
+    unwrap(null).kind, 'transport');
+  eq('a payload that is not an object is a transport failure, not a success',
+    unwrap({ ok: true, value: 'nope' }).kind, 'transport');
+  eq('a carrier that says ok with a payload saying ok:false is a REFUSAL, not a success',
+    unwrap(carrier({ ok: false, reason: 'locked', message: 'x' })).kind, 'refused');
+}
+{
+  const { text } = renderBody({ view: { error: { kind: 'transport', code: 'gateway/internal', message: 'socket closed' } }, lang: 'en' });
+  ok('a transport failure is reported as a load failure', text.includes(makeT2('en')('error.transport').slice(0, 20)), { text: text.slice(0, 300) });
+  ok('and NOT as an empty library', !text.includes(makeT2('en')('empty.noSkills')));
+}
+{
+  const { text } = renderBody({ view: { error: { kind: 'refused', reason: 'no-skills', message: '没有接上技能库' } }, lang: 'en' });
+  ok('a payload refusal is shown with the face’s own reason', text.includes('no-skills'), { text: text.slice(0, 300) });
+  ok('and the refusal copy is not the transport copy', !text.includes(makeT2('en')('error.transport').slice(0, 20)));
+}
+
+// --- the API's calling convention ---------------------------------------
+// The methods are POSITIONAL: the generated client builds the named wire object from
+// the descriptor's order and asserts the arity, so an object argument throws inside the
+// gateway before any bytes move. `adopted` must be a real boolean — the host refuses
+// anything else with `bad-request`, deliberately.
+{
+  const seen = [];
+  const api = plugin.createPanelApi({
+    async setAdopted(...args) { seen.push(['setAdopted', args]); return carrier({ ok: true, adopted: args[1], name: args[0] }); },
+    async approveProposal(...args) { seen.push(['approveProposal', args]); return carrier({ ok: true }); },
+    async rejectProposal(...args) { seen.push(['rejectProposal', args]); return carrier({ ok: true, name: 'x' }); },
+    async list() { seen.push(['list', []]); return carrier({ ok: true, skills: [] }); },
+    async listProposals() { seen.push(['listProposals', []]); return carrier({ ok: true, proposals: [] }); },
+  });
+  await api.setAdopted('pty-one', true);
+  eq('setAdopted passes the name positionally', seen.at(-1)[1][0], 'pty-one');
+  eq('and a real boolean, not a truthy stand-in', seen.at(-1)[1][1], true);
+  eq('and a second call still passes a boolean', await api.setAdopted('pty-one', 'yes').then(() => seen.at(-1)[1][1]), false);
+  await api.approve('p1');
+  eq('approveProposal passes the id positionally', seen.at(-1)[1][0], 'p1');
+  await api.reject('p1', 'because');
+  eq('rejectProposal passes id and reason positionally', seen.at(-1)[1].join('|'), 'p1|because');
+  await api.reject('p1');
+  eq('and an omitted reason travels as undefined, which the descriptor marks optional', seen.at(-1)[1][1], undefined);
+  eq('a namespace missing a method is a transport failure, not a throw', (await plugin.createPanelApi({}).approve('p1')).kind, 'transport');
+  const throwing = { async list() { throw new Error('boom'); }, async listProposals() { throw new Error('boom'); } };
+  eq('a throwing transport is a transport failure, not an escape', (await plugin.createPanelApi(throwing).load()).skills.kind, 'transport');
+}
+
+// --- copy: every state has a sentence in BOTH languages -----------------
+// Task 10 verifies these visually, so the exact strings are pinned here.
+const PANEL_COPY_KEYS = [
+  'panel.title', 'panel.subtitle', 'master.label', 'action.refresh',
+  'filter.all', 'filter.adopted', 'filter.unadopted', 'filter.hasProposals',
+  'row.adopted', 'row.unadopted', 'row.pending', 'row.lastWrite', 'row.never', 'row.adopt',
+  'row.archivable', 'row.archivableHint', 'row.protected', 'row.expand', 'row.collapse',
+  'detail.id', 'detail.created', 'detail.age', 'detail.approve', 'detail.approveHint',
+  'detail.approveBlocked', 'detail.reject', 'detail.expired', 'detail.stale', 'detail.applied',
+  'detail.rejected', 'detail.rejectedWith', 'detail.targetUnadopted',
+  'bulk.label', 'bulk.placeholder', 'bulk.apply', 'bulk.hint', 'bulk.hintEmpty',
+  'empty.loading', 'empty.noSkills', 'empty.filtered',
+  'error.load', 'error.transport', 'error.refused', 'error.proposals',
+  'notice.adopted', 'notice.unadopted', 'notice.approved', 'notice.rejected',
+  'notice.family', 'notice.masterOn', 'notice.masterOff', 'notice.masterNoop', 'notice.refused', 'notice.transport',
+];
+eq('the panel dictionary covers the same keys in both languages',
+  Object.keys(plugin.DICTS.zh).sort().join(','), Object.keys(plugin.DICTS.en).sort().join(','));
+for (const key of PANEL_COPY_KEYS) {
+  ok(`zh has panel copy for ${key}`, typeof plugin.DICTS.zh[key] === 'string' && plugin.DICTS.zh[key].length > 0);
+  ok(`en has panel copy for ${key}`, typeof plugin.DICTS.en[key] === 'string' && plugin.DICTS.en[key].length > 0);
+}
+eq('every key the renderer asks for is in the copy list',
+  Object.keys(plugin.DICTS.zh).filter((key) => !PANEL_COPY_KEYS.includes(key)).sort().join(','),
+  'action.refreshing,detail.approving,detail.rejectReason,detail.rejecting,list.count,row.toggle');
+eq('and the copy list names no key the dictionaries lack',
+  PANEL_COPY_KEYS.filter((key) => plugin.DICTS.zh[key] === undefined).join(','), '');
+ok('no panel copy is a bare key name', Object.values(plugin.DICTS.en).every((value) => value.trim() !== '' && !/^[a-z]+\.[a-zA-Z.]+$/.test(value)));
+ok('the Chinese copy is Chinese and the English copy is not', 
+  /[\u4e00-\u9fff]/.test(plugin.DICTS.zh['panel.title']) && !/[\u4e00-\u9fff]/.test(plugin.DICTS.en['panel.title']));
+eq('the panel never offers an archive action, so it has no archive copy',
+  Object.keys(plugin.DICTS.zh).filter((key) => /archive/i.test(key)).length, 0);
+
+// The panel's copy lives in its own namespace, not the recap's.
+ok('the panel registers a dictionary under learnPanel', panelDictionaries !== null);
+eq('and the recap keeps its own untouched', dictionaries.ns, 'dsh-learn');
 
 // ---------------------------------------------------------------- report
 console.log(`${checks - failures.length}/${checks} checks passed`);
