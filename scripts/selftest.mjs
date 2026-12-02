@@ -2103,6 +2103,60 @@ start('adoption — per-skill consent in the sidecar, never in SKILL.md');
   eq('and reports no creator', managed.createdBy('old-skill'), null);
   eq('a legacy ownership flag is not adoption', managed.isAdopted('legacy-umbrella'), false);
   sameList('the adopt list holds only what setAdopted set', managed.allAdopted(), ['alpha', 'beta']);
+
+  // A record that names no owner at all is bookkeeping, not authorship. The
+  // `isManaged` narrowing is what makes that true, so it is pinned here: a
+  // record existing must never be read as “this plugin wrote the file”.
+  const ownerless = JSON.parse(readFileSync(managed.file, 'utf8'));
+  ownerless.skills.ownerless = { adopted: true, adoptedAt: '2025-01-01T00:00:00.000Z' };
+  writeFileSync(managed.file, JSON.stringify(ownerless, null, 2));
+  managed.invalidate();
+  eq('a record with no owner is not ours', managed.isManaged('ownerless'), false);
+  eq('so it cannot be destroyed by the automatic path', managed.canDestroy('ownerless').ok, false);
+
+  // THE permission boundary. Adoption writes `owner: null` for a skill the
+  // plugin did not create; every later bookkeeping write (a rule write, an
+  // applied proposal, a manual claim) must preserve that, or consent would
+  // quietly become authorship and the skill would become destroyable.
+  managed.setAdopted('users-own', true);
+  managed.claim('users-own', { kind: 'manual', rules: 1 });
+  eq('claiming an adopted original leaves it unowned', managed.facts('users-own').owner, null);
+  eq('so it is still not managed', managed.isManaged('users-own'), false);
+  eq('and still cannot be destroyed', managed.canDestroy('users-own').ok, false);
+  // Taking ownership is an explicit act, and only an explicit act.
+  managed.claim('users-own', { kind: 'adopted', owner: true });
+  eq('an explicit take-over records ownership', managed.isManaged('users-own'), true);
+  eq('and only then may the automatic path destroy it', managed.canDestroy('users-own').ok, true);
+
+  // “Auto-adoption” is a spec non-goal, and `review.claimExisting` really does
+  // pass `adopted: true`. A claim may preserve consent; it may never grant it.
+  managed.claim('forced-adopt', { adopted: true });
+  eq('a claim argument cannot adopt a skill', managed.isAdopted('forced-adopt'), false);
+  managed.claim('forced-umbrella', { adopted: true, kind: 'umbrella', source: 'adopted' });
+  eq('nor can the migration call that passes it', managed.isAdopted('forced-umbrella'), false);
+
+  // Adoption must not remove the documented escape hatch for skills this plugin
+  // did not write: `adopt=true` is the deliberate, ledger-recorded way out.
+  eq('an unrecorded skill can still be archived deliberately', managed.canDestroy('never-recorded', { adopt: true }).ok, true);
+  managed.setAdopted('users-own-2', true);
+  eq('an adopted original refuses the automatic path', managed.canDestroy('users-own-2').ok, false);
+  eq('but honours the deliberate one', managed.canDestroy('users-own-2', { adopt: true }).ok, true);
+  managed.setAdopted('withdrawn', true);
+  managed.setAdopted('withdrawn', false);
+  eq('withdrawing adoption restores the escape hatch too', managed.canDestroy('withdrawn', { adopt: true }).ok, true);
+  const escape = managed.canDestroy('withdrawn').reason;
+  check('and the refusal still names it', typeof escape === 'string' && escape.includes('adopt=true'), escape);
+
+  // Names arrive from a remote face (Task 8). A prototype key used to “succeed”
+  // while persisting nothing, and the plugin's own built-ins are not adoptable.
+  eq('a prototype key is refused', managed.setAdopted('__proto__', true), false);
+  eq(
+    'and nothing was persisted for it',
+    Object.hasOwn(JSON.parse(readFileSync(managed.file, 'utf8')).skills, '__proto__'),
+    false,
+  );
+  eq('a built-in protected skill is refused', managed.setAdopted('self-learning-loop', true), false);
+  eq('and is not adopted', managed.isAdopted('self-learning-loop'), false);
 }
 
 // ============================================================ 8. curator
