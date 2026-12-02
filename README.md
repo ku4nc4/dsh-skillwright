@@ -54,7 +54,7 @@ dsh plugin --profile web add github:ku4nc4/dsh-skillwright
 From a release tarball:
 
 ```sh
-dsh plugin --profile web add -w "https://github.com/ku4nc4/dsh-skillwright/releases/latest/download/dsh-skillwright.tgz"
+dsh plugin --profile web add -w "https://github.com/ku4nc4/dsh-skillwright/releases/latest/download/dsh-skillwright-0.4.0.tgz"
 ```
 
 Requires DSH `>= 0.2.0-rc.1` and Node `>= 22.19`. No runtime dependencies.
