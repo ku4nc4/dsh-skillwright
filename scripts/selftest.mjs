@@ -38,7 +38,7 @@ import { DISCIPLINE_SECTION, GUARD_EXEMPT_SKILL_DIRS, GUARD_ROOT_WORKFLOW_FILES,
 import { migrateOwnSkills, optionalSkillsService, pickSurvivor, probeLearnedRoot } from '../lib/index.js';
 import { createManaged } from '../lib/managed.js';
 import { LEARNED_PROVIDER, LEARNED_RANK, createLearnedProvider, registerLearnedProvider } from '../lib/provider.js';
-import { SELF_REFERENCE_RE, classifyRoute, createProposals, createReview, parseRuleLine, renderRule, RULE_BUDGET, RULE_BUDGET_CHARS, UMBRELLAS } from '../lib/review.js';
+import { SELF_REFERENCE_RE, classifyRoute, targetBySubject, createProposals, createReview, parseRuleLine, renderRule, RULE_BUDGET, RULE_BUDGET_CHARS, UMBRELLAS } from '../lib/review.js';
 import {
   MAX_RULE_LINE_CHARS,
   escapeBraces,
@@ -3505,6 +3505,55 @@ start('language — English parity without demoting Chinese');
     'while an ordinary English technique does not',
     classifyRoute('TECHNIQUE', 'run the node scripts/selftest.mjs suite before every commit'),
     'tool-recovery',
+  );
+
+  // ------------------------------------------------- subject targeting
+  // `classifyRoute` can only answer one of three fixed umbrellas, and the
+  // automatic review passes no `umbrella`, so before this existed EVERY lesson
+  // the loop derived on its own landed in one of those three — a lesson about MC
+  // bleed went to `tool-recovery`. The user's adopted skills were structurally
+  // unreachable by the automatic path, which is why the loop kept creating its
+  // own skills and never updated theirs. `targetBySubject` is the fix.
+  const targetCandidates = [
+    { name: 'mc-approval-generation', description: 'Use when asked for a Blue Label MC or artwork approval.', body: 'MC approval PDF gang bleed signoff customer design' },
+    { name: 'bluelabel-pricing-formulas', description: 'Blue Label sticker/label RFQ pricing or price lookups.', body: 'pricing formula RFQ sticker label material width' },
+    { name: 'roll-gang-material-optimization', description: 'Use when grouping labels into roll gangs for efficiency.', body: 'roll gang jumbo slit lane ups material width' },
+    { name: 'git-operations', description: 'Git commits, branches and history.', body: 'commit branch rebase merge' },
+  ];
+  eq(
+    'a lesson naming an adopted skill targets that skill',
+    targetBySubject('MC approval bleed 1.5mm customer design', targetCandidates)?.name,
+    'mc-approval-generation',
+  );
+  eq(
+    'and Chinese prose around an English skill name still targets it',
+    targetBySubject('MC approval 的 bleed 固定 1.5mm', targetCandidates)?.name,
+    'mc-approval-generation',
+  );
+  eq(
+    'a lesson about pricing targets the pricing skill, not a task umbrella',
+    targetBySubject('RFQ pricing 按 sticker material width 查 formula', targetCandidates)?.name,
+    'bluelabel-pricing-formulas',
+  );
+  eq(
+    'roll gang work targets the gang skill',
+    targetBySubject('roll gang 的 material width 取 jumbo roll', targetCandidates)?.name,
+    'roll-gang-material-optimization',
+  );
+  // The other direction, and the one that matters for safety: an unrelated
+  // statement must NOT be captured by whichever skill happens to share a word.
+  eq('an unrelated lesson targets nothing', targetBySubject('a lesson about neither thing at all xyzzy', targetCandidates), null);
+  eq('an empty candidate list targets nothing', targetBySubject('MC approval bleed', []), null);
+  eq('an empty statement targets nothing', targetBySubject('', targetCandidates), null);
+  // An ambiguous statement (two skills equally close) is left to the umbrella
+  // rather than guessed: a wrong target is a proposal a human has to reject.
+  eq(
+    'a statement equally close to two skills is not guessed',
+    targetBySubject('material width', [
+      { name: 'roll-gang-material-optimization', description: '', body: 'material width' },
+      { name: 'bluelabel-pricing-formulas', description: '', body: 'material width' },
+    ]),
+    null,
   );
 
   // --------------------------------------------------------- detectLanguage
