@@ -676,6 +676,124 @@ eq('and so does the English table', sorted(enCodes), sorted(hostCodes));
 ok('the code list was actually read out of the source', clientCodes.length > 10, { count: clientCodes.length });
 ok('every label is short enough to be a footnote', hostCodes.every((code) => dictionaries.zh[`refusal.${code}`].length <= 20 && dictionaries.en[`refusal.${code}`].length <= 40), { longest: hostCodes.map((code) => dictionaries.en[`refusal.${code}`]).sort((a, b) => b.length - a.length)[0] });
 
+// ---------------------------------- 16. what the producer did (a named skill)
+//
+// `learn action=note umbrella=<name>` used to be unreachable with a user-skill
+// name (the parameter was an enum of the four built-ins), so this file had no
+// producer state at all. Now a named skill answers with one of three real
+// outcomes, and the recap must not fold them into the note vocabulary: a filed
+// proposal SUCCEEDED but wrote nothing, a candidate did not fail but has no
+// home, and only a landed rule says "saved".
+const FILED_RECEIPT =
+  '已提提案（未写入文件）：fx-adopted 的补丁已进审查队列 id=p1a2b3c，批准后才会写入（proposal filed for fx-adopted — nothing was written until it is approved）\n文件 C:\\Users\\admin\\.dsh\\skills\\fx-adopted\\SKILL.md';
+const CANDIDATE_RECEIPT =
+  '未写入：fx-unadopted 没有被采纳，按纪律不为它提提案；把它加进采纳清单就能收集这条教训（candidate for fx-unadopted — adopt to collect）';
+
+function namedNote(turn, umbrella, text, statement = '把规则放进 `## 规则` 段，批准之后再写入') {
+  return fold([
+    startEvent(turn),
+    call(turn, 'c1', 'learn', { action: 'note', kind: 'technique', statement, umbrella }),
+    result(turn, 'c1', false, text),
+  ]);
+}
+
+const filedValue = publish(namedNote(100, 'fx-adopted', FILED_RECEIPT).state, 100);
+eq('a filed proposal earns exactly one line', filedValue.value.entries.length, 1);
+const filedEntry = filedValue.value.entries[0];
+eq('and it has its own key, not a note kind', filedEntry.key, 'note.proposal');
+eq('it is named after the skill the proposal is FOR', filedEntry.name, 'fx-adopted');
+eq('it does not print the arrow, because no rule went into the skill', filedEntry.target, '');
+eq('it quotes no rule, because nothing was written', filedEntry.detail, '');
+eq('it is not coloured as a failure', filedEntry.failed, false);
+eq('and it is idle: the turn queued something, it did not save it', filedEntry.tone, 'idle');
+const filedZh = noteLine(filedValue);
+const filedEn = noteLine(filedValue, 'en');
+ok('the Chinese line names the skill and says nothing was written',
+  filedZh.includes("已为 'fx-adopted' 提提案（未写入文件，批准之后才会写入）"), { line: filedZh });
+ok('the English line is the briefed one', filedEn.includes('learned: proposal filed for fx-adopted'), { line: filedEn });
+ok('a filed proposal never reads as a write', !/已写入|已记下/.test(filedZh), { line: filedZh });
+ok('and never reads as a failure', !/没能记下/.test(filedZh), { line: filedZh });
+ok('the queue id and the 文件 line stay out of the footnote', !filedZh.includes('p1a2b3c') && !filedZh.includes('SKILL.md'), { line: filedZh });
+
+const candidateValue = publish(namedNote(101, 'fx-unadopted', CANDIDATE_RECEIPT).state, 101);
+const candidateEntry = candidateValue.value.entries[0];
+eq('an unadopted target earns its own key', candidateEntry.key, 'note.candidate');
+eq('named after the skill that was not adopted', candidateEntry.name, 'fx-unadopted');
+eq('it is not a failure either — it is an invitation', candidateEntry.failed, false);
+eq('and it is idle for the same reason', candidateEntry.tone, 'idle');
+const candidateZh = noteLine(candidateValue);
+const candidateEn = noteLine(candidateValue, 'en');
+ok('the Chinese line says what to do about it', candidateZh.includes("'fx-unadopted' 还只是候选：采纳之后才会收集这条教训"), { line: candidateZh });
+eq('the English line is the design’s exact sentence', candidateEn.includes('candidate for fx-unadopted — adopt to collect'), true);
+ok('a candidate never reads as a write', !/已写入|已记下/.test(candidateZh), { line: candidateZh });
+ok('and never reads as a failure', !/没能记下/.test(candidateZh), { line: candidateZh });
+
+// The candidate line is not a synonym for "any refusal": the marker is the
+// producer's own bilingual sentence. A gate refusal about the same call must
+// stay a refusal, or every refusal would be dressed as "adopt to collect".
+const plainRefusal = publish(namedNote(102, 'fx-unadopted', '未写入：没有匹配的类级技能：kind=TECHNIQUE\n门槛明细：routed=fail').state, 102);
+const plainEntry = plainRefusal.value.entries[0];
+eq('a gate refusal on a named target stays a note refusal', plainEntry.key, 'note.technique');
+eq('and it is marked failed', plainEntry.failed, true);
+ok('the candidate line does not appear for it', !noteLine(plainRefusal).includes('候选'), { line: noteLine(plainRefusal) });
+
+// The four states, side by side: nothing / created / proposal filed / candidate.
+// `makeT` throws on a missing key, so "renders" here means every dictionary key
+// this state needs exists in BOTH languages.
+const nothingValue = publish(fold([startEvent(103), call(103, 'c1', 'learn', { action: 'status' }), result(103, 'c1')]).state, 103);
+eq('state 1 (nothing) renders no component at all', render(nothingValue, 'zh'), null);
+const createdValue = publish(fold([
+  startEvent(104),
+  call(104, 'c1', 'learn_skill_manage', { action: 'create', name: 'fx-made' }),
+  result(104, 'c1', false, "技能 'fx-made' 已创建"),
+]).state, 104);
+for (const [state, value] of [['created', createdValue], ['filed', filedValue], ['candidate', candidateValue]]) {
+  for (const lang of ['zh', 'en']) {
+    const tree = render(value, lang);
+    ok(`state ${state} renders in ${lang} without a missing key`, tree !== null && texts(tree).length >= 3, texts(tree));
+  }
+}
+ok('state 2 (created) still says the skill was created',
+  texts(render(createdValue, 'zh')).join(' ').includes("技能 'fx-made' 已创建"), { lines: texts(render(createdValue, 'zh')) });
+
+// A turn can do both: file a proposal AND write a rule somewhere else. They are
+// two facts with two different keys, so they do not collapse into one line.
+const bothValue = publish(fold([
+  startEvent(105),
+  call(105, 'c1', 'learn', { action: 'note', kind: 'technique', statement: 'x', umbrella: 'fx-adopted' }),
+  result(105, 'c1', false, FILED_RECEIPT),
+  call(105, 'c2', 'learn', { action: 'note', kind: 'technique', statement: 'y', umbrella: 'tool-recovery' }),
+  result(105, 'c2', false, '已写入 tool-recovery 的规则 r9：先用 `node --check` 再提交'),
+]).state, 105);
+eq('a proposal and a write in one turn are two lines', bothValue.value.entries.length, 2);
+eq('the proposal keeps its key', bothValue.value.entries[0].key, 'note.proposal');
+eq('the write keeps the note key', bothValue.value.entries[1].key, 'note.technique');
+ok('both are visible', noteLine(bothValue).includes('提提案') && noteLine(bothValue).includes('已记下一条做法'), { line: noteLine(bothValue) });
+
+// Filing the same patch twice prints once (the producer itself reports
+// `duplicate: true` for the second attempt); a different skill does not.
+const twiceFiled = fold([
+  startEvent(106),
+  call(106, 'c1', 'learn', { action: 'note', kind: 'technique', statement: 'x', umbrella: 'fx-adopted' }),
+  result(106, 'c1', false, FILED_RECEIPT),
+  call(106, 'c2', 'learn', { action: 'note', kind: 'technique', statement: 'x', umbrella: 'fx-adopted' }),
+  result(106, 'c2', false, FILED_RECEIPT),
+]);
+const twiceValue = publish(twiceFiled.state, 106);
+eq('the same proposal twice is one line', twiceValue.value.entries.length, 1);
+eq('and it is counted', twiceValue.value.entries[0].count, 2);
+
+// Pinned against the writers, the same way `REFUSED_PREFIX` is: these three
+// literals are the whole contract between `lib/tools.js`, `lib/review.js` and
+// this file. A reworded receipt would silently drop the state back to
+// "没能记下这条…", so it has to be a red test.
+ok('tools.js still writes the filed-proposal receipt this line reads',
+  toolsSource.includes('`已提提案（未写入文件）：${result.name} 的补丁已进审查队列 id=${result.id}'));
+ok('tools.js reprints the candidate sentence instead of the bare reason',
+  toolsSource.includes('return `未写入：${why}`'));
+ok('and the producer owns the candidate wording',
+  readFileSync(join(HERE, '..', 'lib', 'review.js'), 'utf8').includes('（candidate for ${skill} — adopt to collect）'));
+
 // ---------------------------------------------------------------- report
 console.log(`${checks - failures.length}/${checks} checks passed`);
 if (failures.length > 0) {

@@ -1762,6 +1762,159 @@ start('producer — adopted skills get proposals, not rewrites');
   );
 }
 
+// ============================================================ 3e. targeting
+//
+// Task 5c built the producer, but the MODEL-FACING `learn` tool still offered
+// `umbrella` as an enum of the four built-ins, so no conversation could name a
+// user skill: the producer was reachable from tests only, and the design's
+// central behaviour (a lesson about the user's own skill becomes a reviewed
+// proposal) could not happen in a real session. This section pins the widened
+// contract and the order of its refusals:
+//
+//   syntax  (isLegalName)  → existence (skills.exists)  → consent (adopted)
+//
+// Order is not cosmetic: `skills.locate` JOINS the name onto the skills root, so
+// an unchecked name is a path, not a name. An illegal name must be refused as a
+// name problem, before any lookup, and must never be reported as "no such skill"
+// (which invites the model to retry the same illegal string).
+start('targeting — the model can name any adopted skill, and hears what happened');
+{
+  const home = makeHome('targeting');
+  const world = makeWorld(home);
+  const { skills, managed, proposals, review, tools } = world;
+  const fixturePath = fileURLToPath(new URL('../test-fixtures/library/fx-library-original/SKILL.md', import.meta.url));
+  const fixtureText = readFileSync(fixturePath, 'utf8');
+  /** Install a copy of the real library fixture under a new name. */
+  const putSkill = (name) => {
+    const dir = join(home, 'skills', name);
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, 'SKILL.md'), fixtureText.replace(/^name: fx-library-original$/m, `name: ${name}`), 'utf8');
+    return join(dir, 'SKILL.md');
+  };
+  const RULE = '命名落点之后只提提案：把规则放进 `## 规则` 段，等批准再写入，别直接改用户文件';
+  const RULE2 = '没有采纳的技能只给候选：先 `managed.setAdopted` 再收集，不要绕过同意检查';
+
+  // --- the parameter contract ---------------------------------------------
+  // `createTools` returns the raw spec when no host `defineTool` is supplied
+  // (which is the case in this harness), so the parameter map IS `parameters`
+  // here; the host's JSON-schema wrapper puts it under `properties`.
+  const umbrellaParam = tools.learn.parameters?.properties?.umbrella ?? tools.learn.parameters?.umbrella ?? {};
+  eq('the umbrella parameter is still a string', umbrellaParam.type, 'string');
+  eq('the enum of four built-ins is gone', umbrellaParam.enum, undefined);
+  check(
+    'the description names all four built-ins, so implicit routing stays documented',
+    ['durable-preferences', 'tool-recovery', 'environment-facts', 'agent-engineering'].every((name) =>
+      String(umbrellaParam.description || '').includes(name),
+    ),
+    umbrellaParam.description,
+  );
+  check(
+    'and documents the widened half: any existing (adopted) skill name',
+    /采纳|adopt/.test(String(umbrellaParam.description || '')) && /任意|any/.test(String(umbrellaParam.description || '')),
+    umbrellaParam.description,
+  );
+  check(
+    'the tool description says what happens to a named skill (proposal, not a write)',
+    /提案|proposal/.test(String(tools.learn.description || '')),
+    String(tools.learn.description || '').slice(0, 200),
+  );
+
+  // --- an ADOPTED user skill: a proposal, and nothing written --------------
+  const adoptedFile = putSkill('fx-targeting-adopted');
+  managed.setAdopted('fx-targeting-adopted', true);
+  const adoptedBytes = readFileSync(adoptedFile);
+  const filedText = String(
+    await call(tools.learn, { action: 'note', statement: RULE, kind: 'technique', umbrella: 'fx-targeting-adopted', session: 's-target' }),
+  );
+  check('naming an adopted user skill files a proposal', /已提提案（未写入文件）/.test(filedText), filedText);
+  check('and the receipt says nothing was written', !filedText.includes('已写入'), filedText);
+  check('the English half is there too', /proposal filed for fx-targeting-adopted/.test(filedText), filedText);
+  check('the target file is byte-identical', readFileSync(adoptedFile).equals(adoptedBytes));
+  eq(
+    'the queue holds it under the named skill',
+    proposals.list({ status: 'pending' }).filter((row) => row.name === 'fx-targeting-adopted').length,
+    1,
+  );
+
+  // --- an UNADOPTED skill: the candidate, and no proposal ------------------
+  const unadoptedFile = putSkill('fx-targeting-unadopted');
+  const unadoptedBytes = readFileSync(unadoptedFile);
+  const beforeCandidate = proposals.list().length;
+  const candidateText = String(
+    await call(tools.learn, { action: 'note', statement: RULE2, kind: 'technique', umbrella: 'fx-targeting-unadopted', session: 's-target' }),
+  );
+  check('an unadopted target is a refusal, not a write', /^未写入：/.test(candidateText), candidateText);
+  check('and it carries the candidate line verbatim', candidateText.includes('candidate for fx-targeting-unadopted — adopt to collect'), candidateText);
+  check('it names the skill and says how to collect it', candidateText.includes('fx-targeting-unadopted') && candidateText.includes('采纳'), candidateText);
+  check('nothing was filed for it', proposals.list().length === beforeCandidate, { before: beforeCandidate, after: proposals.list().length });
+  check('and the unadopted file is byte-identical', readFileSync(unadoptedFile).equals(unadoptedBytes));
+
+  // --- a skill that does not exist: refused, and it says which problem -----
+  const missingText = String(
+    await call(tools.learn, { action: 'note', statement: RULE, kind: 'technique', umbrella: 'fx-targeting-never-existed', session: 's-target' }),
+  );
+  check('an unknown name is refused', /^未写入：/.test(missingText), missingText);
+  check('with the "no such skill" reason, not the illegal-name one', missingText.includes('技能不存在'), missingText);
+  check('and it points at the create funnel', missingText.includes('learn_skill_manage'), missingText);
+  check('an unknown name created no skill and filed nothing', skills.exists('fx-targeting-never-existed') === false);
+
+  // --- an ILLEGAL name: refused BEFORE any filesystem access ---------------
+  // The spy is the whole assertion. `skills.exists` is the first thing
+  // `review.remember` would call, and it joins the raw string onto the skills
+  // root — so "was it called?" is the difference between a name check and a
+  // path check that got lucky.
+  const realExists = skills.exists;
+  const lookups = [];
+  skills.exists = (name) => {
+    lookups.push(String(name));
+    return realExists(name);
+  };
+  const illegalText = String(
+    await call(tools.learn, { action: 'note', statement: RULE, kind: 'technique', umbrella: '../escape/SKILL', session: 's-target' }),
+  );
+  check('an illegal name is refused as a name problem', /^未写入：技能名不合法/.test(illegalText), illegalText);
+  check('and the reason is on ONE short first line, so the recap can show it', illegalText.split('\n')[0].length < 40, illegalText);
+  check('the tool-level refusal carries its own machine-readable code', illegalText.includes('门槛明细：name=illegal'), illegalText);
+  check('and a bilingual explanation, because the model reads this not the recap', /illegal skill name/.test(illegalText), illegalText);
+  eq('nothing looked the illegal name up on disk', lookups.length, 0);
+  // Control: the SAME spy sees a legal-but-unknown name, so a passing test above
+  // cannot be an artifact of never reaching the lookup at all.
+  await call(tools.learn, { action: 'note', statement: RULE, kind: 'technique', umbrella: 'fx-targeting-control', session: 's-target' });
+  check('a legal name does reach the filesystem', lookups.includes('fx-targeting-control'), lookups);
+  skills.exists = realExists;
+
+  // Novelty: the illegal-name refusal must not be reachable by the producer's
+  // other refusals. `review.remember` validates it too, so a direct caller
+  // (the remote face files lessons this way) cannot slip a path through.
+  const directIllegal = review.remember({ statement: RULE, kind: SIGNAL.TECHNIQUE, umbrella: '../../etc/passwd', source: 'note', session: 's-target' });
+  eq('the producer validates the name on its own path as well', directIllegal.reason.startsWith('技能名不合法'), true);
+  eq('and it is a refusal, not a candidate', directIllegal.refused, true);
+
+  // --- implicit routing is untouched ---------------------------------------
+  const implicitHome = makeHome('targeting-implicit');
+  const implicitWorld = makeWorld(implicitHome);
+  const implicit = await call(implicitWorld.tools.learn, {
+    action: 'note',
+    statement: '用户要求：以后跑 `pnpm run build` 之前先 `pnpm run typecheck`，别直接构建。',
+    kind: 'remember-request',
+    session: 's-target',
+  });
+  check('naming nothing still routes to a built-in umbrella, as before', /已写入 durable-preferences 的规则/.test(String(implicit)), implicit);
+
+  // The widened meaning stops where a file is DELETED. `umbrella` is documented
+  // to accept any skill on the note path, so the same argument reaching
+  // `consolidate` would offer rule surgery on a user-authored skill — the one
+  // thing the fork promises never happens outside a reviewed diff.
+  const adoptedForConsolidate = putSkill('fx-targeting-consolidate');
+  const beforeConsolidate = readFileSync(adoptedForConsolidate, 'utf8');
+  const surgery = String(await call(tools.learn, { action: 'consolidate', umbrella: 'fx-targeting-consolidate', dryRun: false }));
+  check('consolidate refuses a named user skill', /consolidate 只处理四个内置伞形技能/.test(surgery), surgery);
+  check('and points at the proposal route instead', /learn action=note umbrella=fx-targeting-consolidate/.test(surgery), surgery);
+  eq('the file is byte-identical after the refusal', readFileSync(adoptedForConsolidate, 'utf8'), beforeConsolidate);
+  const builtinOnly = String(await call(tools.learn, { action: 'consolidate', umbrella: 'tool-recovery', dryRun: true }));
+  check('a built-in umbrella still consolidates', /合并预览/.test(builtinOnly), builtinOnly);
+}
+
 // ============================================================ 4. text
 
 start('text — the P0-1 regression and the anti-capture gate');
