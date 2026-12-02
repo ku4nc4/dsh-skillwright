@@ -1554,6 +1554,40 @@ start('producer — adopted skills get proposals, not rewrites');
     dupText.slice(dupText.indexOf('## 备注')),
   );
 
+  // --- bookkeeping must not take ownership --------------------------------
+  // `consolidate` and `undoRule` update the sidecar's rule count. `claim()`
+  // defaults an UNRECORDED name to `owner: dsh-learn`, so before this fix one
+  // merge or one undo turned a skill the user wrote and never adopted into one
+  // the curator was free to archive: `isManaged` false -> true, `canDestroy`
+  // {ok:false} -> {ok:true}. Rule surgery is bookkeeping, not authorship, so
+  // it may update a record — never create ownership.
+  const userConsolidate = putSectionSkill(home, 'fx-producer-user-consolidate');
+  writeFileSync(
+    userConsolidate.file,
+    userConsolidate.text.replace(
+      '- 既有规则先留着。 <!-- r:keep0001 -->',
+      [
+        '- 提交前先跑 `node scripts/selftest.mjs`，再检查账本。 <!-- r:user0001 -->',
+        '- 提交前先跑 `node scripts/selftest.mjs`，再检查 `.dsh` 下的账本。 <!-- r:user0002 -->',
+      ].join('\n'),
+    ),
+    'utf8',
+  );
+  eq('the user skill has no sidecar record before the merge', managed.facts('fx-producer-user-consolidate'), null);
+  eq('and the curator cannot archive it', managed.canDestroy('fx-producer-user-consolidate').ok, false);
+  const userMerged = review.consolidate({ umbrella: 'fx-producer-user-consolidate', dryRun: false });
+  const userMergeEntry = userMerged.report.find((entry) => entry.umbrella === 'fx-producer-user-consolidate') || {};
+  eq('the merge itself still happens', Array.isArray(userMergeEntry.merges) ? userMergeEntry.merges.length : -1, 1);
+  eq('but bookkeeping creates no ownership record', managed.facts('fx-producer-user-consolidate'), null);
+  eq('so the skill stays undestroyable', managed.canDestroy('fx-producer-user-consolidate').ok, false);
+
+  const userUndo = putSectionSkill(home, 'fx-producer-user-undo');
+  eq('this user skill has no sidecar record either', managed.facts('fx-producer-user-undo'), null);
+  eq('undoing its rule succeeds', review.undoRule('fx-producer-user-undo', 'keep0001').ok, true);
+  eq('and leaves no rule behind', skills.readRules('fx-producer-user-undo').length, 0);
+  eq('and records no ownership', managed.facts('fx-producer-user-undo'), null);
+  eq('leaving it undestroyable too', managed.canDestroy('fx-producer-user-undo').ok, false);
+
   // --- a target the loop created may be updated directly -------------------
   const loop = skills.create({
     name: 'fx-producer-loop-made',
@@ -3841,7 +3875,7 @@ start('curator — one idle basis, seed-first-tick, archive-only');
 start('tools — the model-facing boundary');
 {
   const home = makeHome('tools');
-  const { tools, skills, managed, store, capture } = makeWorld(home);
+  const { tools, skills, managed, store, capture, review } = makeWorld(home);
 
   for (const key of ['learn', 'learnReview', 'learnCurator', 'skillManage', 'learnSkills']) {
     // The registry key is the camelCase VARIABLE name; the tool's own `name`
@@ -3993,6 +4027,33 @@ start('tools — the model-facing boundary');
     /自检通过/.test(String(doctor)) && !String(doctor).includes('✗ host-root'),
     doctor,
   );
+  // The TWO-ROOT wiring. `tools.js` has to hand `dedicatedRoot` to the doctor,
+  // and until this assertion existed, deleting
+  // `dedicatedRoot: skills.hasDedicatedRoot()` left the whole suite green: the
+  // shipped one-root default is the only mode the doctor cases exercised, and
+  // its report happens to be right when the flag is missing. The opt-in mode's
+  // report is not — every healthy two-root install would be told the host
+  // cannot see the dedicated root. So spy on what the tool actually passes.
+  const seenDoctorOptions = [];
+  const realDoctor = review.doctor;
+  review.doctor = (options = {}) => {
+    seenDoctorOptions.push(options);
+    return realDoctor(options);
+  };
+  const oneRootDoctor = await call(tools.learn, { action: 'doctor' });
+  check('doctor is still reachable with the spy in place', String(oneRootDoctor).length > 0, oneRootDoctor);
+  eq('the tool passes dedicatedRoot: false for a one-root install', seenDoctorOptions[0]?.dedicatedRoot, false);
+  const twoRootHome = makeHome('tools-doctor-two-root');
+  const twoRoot = makeDedicatedWorld(twoRootHome);
+  const twoRootDoctor = twoRoot.review.doctor;
+  let twoRootOptions = null;
+  twoRoot.review.doctor = (options = {}) => {
+    twoRootOptions = options;
+    return twoRootDoctor(options);
+  };
+  await call(twoRoot.tools.learn, { action: 'doctor' });
+  eq('and dedicatedRoot: true in the opt-in two-root mode', twoRootOptions?.dedicatedRoot, true);
+  review.doctor = realDoctor;
 
   // doctor must be able to WARN.
   //
