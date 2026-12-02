@@ -207,6 +207,7 @@ function makeWorld(home, overrides = {}) {
     protectedNames: managed.BUILTIN_PROTECTED,
     managed,
     languageFallback: config.language.fallback,
+    ledger: (row) => store.appendLedger(row),
   });
   const capture = new Capture(config);
   const curator = createCurator({ store, skills, managed, config, ledger: store });
@@ -468,7 +469,7 @@ start('skills — the learned root and rule surgery');
 start('create path — depth-1 creation, gated by skillctl lint');
 {
   const home = makeHome('create');
-  const { skills, managed } = makeWorld(home);
+  const { skills, managed, store } = makeWorld(home);
   const fixture = fileURLToPath(new URL('../test-fixtures/library/fx-library-original/SKILL.md', import.meta.url));
   const originalDir = join(home, 'skills', 'fx-library-original');
   mkdirSync(originalDir, { recursive: true });
@@ -515,6 +516,11 @@ start('create path — depth-1 creation, gated by skillctl lint');
   eq('a brand-new name is owned, not left unowned', managed.facts('fx-new-skill').owner, 'dsh-learn');
   check('the adoption carries its timestamp', typeof managed.facts('fx-new-skill').adoptedAt === 'string');
   eq('the sidecar records the real rule count, not zero', managed.facts('fx-new-skill').rules, 1);
+  check(
+    'the create leaves a ledger row like every other write decision',
+    store.readLedger().some((row) => row.action === 'skill.create' && row.skill === 'fx-new-skill' && row.createdBy === 'learn'),
+    store.readLedger().filter((row) => row.action === 'skill.create').slice(-1),
+  );
 
   // The funnel refuses to create half a skill: no sidecar, no create.
   const orphan = createSkills({ root: join(home, 'skills'), legacyRoot: join(home, 'skills') });
@@ -561,6 +567,53 @@ start('create path — depth-1 creation, gated by skillctl lint');
   eq('a directory collision is refused', collision.ok, false);
   eq('the user draft survives', readFileSync(join(home, 'skills', 'fx-dir-collision', 'draft.txt'), 'utf8'), 'user draft\n');
   eq('and no SKILL.md was invented beside it', existsSync(join(home, 'skills', 'fx-dir-collision', 'SKILL.md')), false);
+
+  // --- two-root mode: a name in the OTHER root is still taken ---------------
+  // The data-loss case. Before this fix, create looked only at `learnedDir`,
+  // wrote a second copy of the user's own skill, claimed the name as ours, and
+  // migration then judged the user's copy a stale duplicate and DELETED it
+  // (prune, not archive). Every step of that chain is pinned here.
+  const splitHome = makeHome('create-two-root');
+  const split = makeDedicatedWorld(splitHome);
+  const userName = 'fx-user';
+  const userDir = join(splitHome, 'skills', userName);
+  const userText = '---\nname: fx-user\ndescription: 用户自己写的技能\n---\n\n这是我的正文。\n';
+  mkdirSync(userDir, { recursive: true });
+  writeFileSync(join(userDir, 'SKILL.md'), userText, 'utf8');
+  const steal = split.skills.create({ name: userName, description: 'steal', body: '# steal\n', language: 'en' });
+  eq('a name that exists only in the legacy root is refused', steal.ok, false);
+  check('and the refusal names the file it found', String(steal.reason).includes(join(userDir, 'SKILL.md')), steal.reason);
+  eq('the user file is byte-identical', readFileSync(join(userDir, 'SKILL.md'), 'utf8'), userText);
+  eq('no second copy was written into the dedicated root', existsSync(join(split.skills.learnedDir, userName)), false);
+  eq('the user skill was not claimed', split.managed.isManaged(userName), false);
+  eq('and no sidecar record was invented for it', split.managed.facts(userName), null);
+
+  // Before the probe answers, `activeRoot()` is the root the host already
+  // scans; a create must follow it, not the invisible dedicated target.
+  const preLive = split.skills.create({ name: 'fx-pre-live', description: '探测前创建', body: '# pre\n', language: 'en' });
+  eq('a pre-probe create succeeds', preLive.ok, true);
+  eq('and lands in the root the host can see', preLive.path, join(splitHome, 'skills', 'fx-pre-live', 'SKILL.md'));
+  eq('not in the dedicated root', existsSync(join(split.skills.learnedDir, 'fx-pre-live')), false);
+
+  // The same refusal applies to a skill that exists only in the dedicated root.
+  mkdirSync(join(split.skills.learnedDir, 'fx-in-learned'), { recursive: true });
+  writeFileSync(
+    join(split.skills.learnedDir, 'fx-in-learned', 'SKILL.md'),
+    '---\nname: fx-in-learned\ndescription: d\n---\n\nx\n',
+    'utf8',
+  );
+  eq('a name in the dedicated root is refused as well', split.skills.create({ name: 'fx-in-learned', description: 'd', body: '# x\n' }).ok, false);
+
+  // Migration may never prune the copy it was not allowed to duplicate. The
+  // duplicate-and-delete chain started with the create above returning ok.
+  split.skills.setLive(true);
+  const migrated = migrateOwnSkills({ skills: split.skills, managed: split.managed, store: split.store });
+  eq('migration prunes nothing it was not given a duplicate of', migrated.pruned, 0);
+  eq('the user skill survives the migration', existsSync(join(userDir, 'SKILL.md')), true);
+  check(
+    'still byte-identical after migration',
+    existsSync(join(userDir, 'SKILL.md')) && readFileSync(join(userDir, 'SKILL.md'), 'utf8') === userText,
+  );
 
   // --- language: no "und" body ---------------------------------------------
   // `123`/`456` has no letters at all, so detection honestly says `und`.
@@ -1823,6 +1876,16 @@ start('review — propose, promote, reinforce, consolidate, undo');
   eq('nothing registered at all is also a fault', hooked({ applied: [], reason: '宿主没有提供 systemPrompt' }).ok, false);
   check('and it repeats the host\'s own reason', /宿主没有提供 systemPrompt/.test(String(hooked({ applied: [], reason: '宿主没有提供 systemPrompt' }).detail)));
 
+  // The shipped install has ONE root, and `doctor()`'s default has to describe
+  // that truth. A `dedicatedRoot = true` default reported `host-root` as a hard
+  // fault on every healthy default install for any caller that omitted the flag.
+  const shipped = makeWorld(makeHome('review-doctor-default'));
+  shipped.skills.write('shipped-skill', { description: 'd', body: '# x\n', meta: {} });
+  const shippedReport = shipped.review.doctor({ customRoots: [] });
+  const shippedHost = shippedReport.checks.find((entry) => entry.id === 'host-root');
+  eq('a one-root doctor call without the flag does not invent a fault', shippedHost?.ok, true);
+  eq('and the whole report is healthy', shippedReport.ok, true);
+
   // `legacy` is positional (anything outside the dedicated root), so a
   // hand-written skill is indistinguishable from our own leftover by path
   // alone. Doctor has to tell them apart by ownership, or the self-check stays
@@ -2540,6 +2603,14 @@ start('tools — the model-facing boundary');
   const doctor = await call(tools.learn, { action: 'doctor' });
   check('doctor is reachable through the tool', typeof doctor === 'string' && doctor.length > 0, doctor);
   check('doctor names the skill root', doctor.includes(skills.learnedDir), doctor);
+  // One root is the SHIPPED mode. A doctor that only passes when told about a
+  // dedicated root reports a fault on every healthy default install; the
+  // default must be the safe direction and the output must say 自检通过.
+  check(
+    'a healthy one-root install passes doctor with no false host-root fault',
+    /自检通过/.test(String(doctor)) && !String(doctor).includes('✗ host-root'),
+    doctor,
+  );
 
   // doctor must be able to WARN.
   //
@@ -2590,7 +2661,15 @@ start('tools — the model-facing boundary');
   const organizeReal = await call(tools.learn, { action: 'organize', dryRun: false });
   check('organize really runs', typeof organizeReal === 'string' && organizeReal.length > 0, organizeReal);
   check('organize names the dedicated root', String(organizeReal).includes(skills.learnedDir), organizeReal);
-  check('organize reports the provider instead of a profile patch', /技能提供者/.test(String(organizeReal)), organizeReal);
+  // One root: there is nothing to collect, and the message must say THAT rather
+  // than 「技能提供者没注册上」 (a fault report about a mechanism this install
+  // does not use). The old assertion passed on the word 技能提供者 appearing in
+  // either sentence, which is exactly why it could not catch the wrong one.
+  check(
+    'one-root organize says there is nothing to collect',
+    /只有一个技能根/.test(String(organizeReal)) && /没有旧副本需要搬/.test(String(organizeReal)),
+    organizeReal,
+  );
   // The dedicated root is served by this plugin's own provider now, so nothing
   // may edit the user's profile — that was the defect the provider replaced.
   const untouched = readFileSync(join(FAKE_PROFILE, 'cordis.patch.yml'), 'utf8');
