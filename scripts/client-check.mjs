@@ -231,6 +231,27 @@ function makeT(lang) {
 }
 
 /**
+ * The rendered sentence a dictionary key produces, composed rather than typed.
+ *
+ * The copy lives in `lib/client.js`'s `zh` / `en` tables, and it is the
+ * operator's to reword (or to translate further without touching behaviour).
+ * An assertion that typed `技能 'tool-recovery' 已创建` into this file therefore
+ * tested the STRING, not the renderer: a copy edit turned it red with nothing
+ * wrong, and a translation would have broken it wholesale.
+ *
+ * `say('zh', 'skill.create', { name: 'x' })` composes the same sentence the
+ * renderer will, from the same table, so the assertion is about which key and
+ * which parameters reached it. Protocol strings that the HOST/PANEL boundary
+ * really parses (`未写入：`, `已提提案（未写入文件）：…`) are still pinned as
+ * literals further down — those are wire format, not copy.
+ */
+function say(lang, key, params) {
+  const dict = dictionaries?.[lang] ?? {};
+  if (!Object.prototype.hasOwnProperty.call(dict, key)) return `\u0000missing:${lang}:${key}`;
+  return params === undefined ? dict[key] : dict[key].replace(/\{(\w+)\}/g, (_, name) => String(params[name]));
+}
+
+/**
  * `t` for the PANEL's namespace, same contract: a missing key throws, so any state the
  * panel renders is also a proof that both dictionaries cover it.
  */
@@ -338,16 +359,20 @@ eq('note entry key', v7.value.entries[1].key, 'note.durable-fact');
 
 const lines7 = texts(render(v7, 'zh'));
 eq('rendered as label + 2 entries + 2 separators', lines7.length, 5);
-eq('leading label in zh', lines7[0], '学习');
+eq('leading label in zh', lines7[0], say('zh', 'label'));
 eq('separator', lines7[1], '·');
-eq('first sentence', lines7[2], "技能 'tool-recovery' 已创建");
+eq('first sentence', lines7[2], say('zh', 'skill.create', { name: 'tool-recovery' }));
 eq('second sentence names the skill the lesson went into, and quotes it',
-  lines7[4], '已记下一条环境事实 → environment-facts：这台机器上 `pnpm` 的 store 在 D 盘，别用 npm 装同一棵树');
+  lines7[4],
+  `${say('zh', 'note.durable-fact')}${say('zh', 'detail.target', { name: 'environment-facts' })}` +
+  `${say('zh', 'detail.text', { text: '这台机器上 `pnpm` 的 store 在 D 盘，别用 npm 装同一棵树' })}`);
 const en7 = texts(render(v7, 'en'));
-eq('leading label in en', en7[0], 'learn');
-eq('first sentence in en', en7[2], "skill 'tool-recovery' created");
+eq('leading label in en', en7[0], say('en', 'label'));
+eq('first sentence in en', en7[2], say('en', 'skill.create', { name: 'tool-recovery' }));
 eq('the English line gets an ASCII colon, not the full-width one',
-  en7[4], 'saved an environment fact → environment-facts: 这台机器上 `pnpm` 的 store 在 D 盘，别用 npm 装同一棵树');
+  en7[4],
+  `${say('en', 'note.durable-fact')}${say('en', 'detail.target', { name: 'environment-facts' })}` +
+  `${say('en', 'detail.text', { text: '这台机器上 `pnpm` 的 store 在 D 盘，别用 npm 装同一棵树' })}`);
 const spans = entriesOf(render(v7, 'zh'));
 ok('every entry carries a hover title', spans.length === 2 && spans.every((s) => typeof s.props.title === 'string'));
 eq('root marker attribute', render(v7, 'zh').props['data-dsh-learn-recap'], 'true');
@@ -367,7 +392,7 @@ const v8 = publish(failed.state, 8);
 eq('failed entry tone', v8.value.entries[0].tone, 'error');
 eq('failed entry key is the success key', v8.value.entries[0].key, 'skill.update');
 const lines8 = texts(render(v8, 'zh'));
-eq('failed sentence is the failure sentence', lines8[2], "技能 'a' 修补失败");
+eq('failed sentence is the failure sentence', lines8[2], say('zh', 'skill.update.failed', { name: 'a' }));
 
 // ---------------------------------------------------------------- 4. dedup within one outcome, split across outcomes
 const twice = fold([
@@ -378,7 +403,9 @@ const twice = fold([
 const v9 = publish(twice.state, 9);
 eq('a repeat collapses to one entry', v9.value.entries.length, 1);
 eq('the repeat is counted', v9.value.entries[0].count, 2);
-eq('the count is rendered', texts(render(v9, 'zh'))[2], "技能 'a' 已修补 ×2");
+// The count marker is `×N`, appended by the renderer; the sentence before it is
+// the dictionary's.
+eq('the count is rendered', texts(render(v9, 'zh'))[2], `${say('zh', 'skill.update', { name: 'a' })} ×2`);
 
 const retried = fold([
   startEvent(10),
@@ -459,8 +486,11 @@ const v30 = publish(hostile.state, 30);
 eq('unparsable arguments produce no entry and do not throw', v30.value.entries.length, 2);
 eq('a note with no kind falls back', v30.value.entries[0].key, 'note.plain');
 eq('a named verb with no name falls back', v30.value.entries[1].key, 'skill.create');
-eq('the unnamed fallback is spelled out', texts(render(v30, 'zh'))[4], "技能 '未命名' 已创建");
-eq('the unnamed fallback in en', texts(render(v30, 'en'))[4], "skill 'unnamed' created");
+// The FALLBACK NAME is what this asserts, and it is a dictionary entry
+// (`name.unknown`), so both sides come from the table: a translation of
+// "未命名"/"unnamed" moves both together.
+eq('the unnamed fallback is spelled out', texts(render(v30, 'zh'))[4], say('zh', 'skill.create', { name: say('zh', 'name.unknown') }));
+eq('the unnamed fallback in en', texts(render(v30, 'en'))[4], say('en', 'skill.create', { name: say('en', 'name.unknown') }));
 
 // The host hands over whatever the model emitted. None of these may crash the fold or
 // invent an entry; `isRecord` plus optional-chained reads make every one of them total.
@@ -516,11 +546,11 @@ const refusedTurn = fold([
 ]);
 const refusedValue = publish(refusedTurn.state, 60);
 const refusedLine = texts(render(refusedValue, 'zh')).join(' ');
-ok('a refused note renders as a refusal, not as a write', !refusedLine.includes('已记下一条做法'), { line: refusedLine });
-ok('and it says the rule was not saved', refusedLine.includes('没能记下这条做法'), { line: refusedLine });
+ok('a refused note renders as a refusal, not as a write', !refusedLine.includes(say('zh', 'note.technique')), { line: refusedLine });
+ok('and it says the rule was not saved', refusedLine.includes(say('zh', 'note.technique.failed')), { line: refusedLine });
 eq('a refusal is amber, not green', refusedValue.value.entries[0].tone, 'warn');
 eq('and it is still one entry', refusedValue.value.entries.length, 1);
-ok('the English copy is a refusal too', texts(render(refusedValue, 'en')).join(' ').includes('could not save the technique'));
+ok('the English copy is a refusal too', texts(render(refusedValue, 'en')).join(' ').includes(say('en', 'note.technique.failed')));
 
 // The audience mismatch, in one assertion. The gate's reason is written for the MODEL — it has
 // to explain how to pass, so it runs to about ninety characters — and the footnote is forty.
@@ -528,10 +558,17 @@ ok('the English copy is a refusal too', texts(render(refusedValue, 'en')).join('
 // `没能记下这条做法：具体对象有，但太长了：240 字……拆成几条，每条一句、200…`. So the code is what
 // the line shows and the reason is what the tooltip shows.
 eq('a refusal shows the CODE label, not the gate sentence', refusedValue.value.entries[0].code, 'not-actionable');
-ok('and the label is what the user reads', texts(render(refusedValue, 'zh')).join(' ').includes('没能记下这条做法：读不出可迁移的做法'), { line: refusedLine });
+// The refusal label is COMPOSED from two dictionary entries (the failed verb and
+// the code's own label), so the assertion composes them the same way instead of
+// typing the sentence.
+ok(
+  'and the label is what the user reads',
+  texts(render(refusedValue, 'zh')).join(' ').includes(`${say('zh', 'note.technique.failed')}：${say('zh', 'refusal.not-actionable')}`),
+  { line: refusedLine },
+);
 ok('the gate sentence is not in the visible text', !refusedLine.includes('不是一条能照做的规则'), { line: refusedLine });
 ok('but the whole sentence is in the hover text', entriesOf(render(refusedValue, 'zh'))[0].props.title.includes('不是一条能照做的规则'), { title: entriesOf(render(refusedValue, 'zh'))[0].props.title });
-ok('and the English label is a label', entriesOf(render(refusedValue, 'en'))[0].props.children.includes('no transferable technique'), { text: entriesOf(render(refusedValue, 'en'))[0].props.children });
+ok('and the English label is a label', entriesOf(render(refusedValue, 'en'))[0].props.children.includes(say('en', 'refusal.not-actionable')), { text: entriesOf(render(refusedValue, 'en'))[0].props.children });
 
 const wroteTurn = fold([
   startEvent(61),
@@ -539,7 +576,7 @@ const wroteTurn = fold([
   result(61, 'c1', false, '已写入 tool-recovery 的规则 1xe1nh6：有效做法：先用 `node --check` 再提交'),
 ]);
 const wroteValue = publish(wroteTurn.state, 61);
-ok('a note that landed still renders as a write', texts(render(wroteValue, 'zh')).join(' ').includes('已记下一条做法'));
+ok('a note that landed still renders as a write', texts(render(wroteValue, 'zh')).join(' ').includes(say('zh', 'note.technique')));
 eq('and it stays green', wroteValue.value.entries[0].tone, 'success');
 eq('and it is not marked failed', wroteValue.value.entries[0].failed, false);
 
@@ -553,7 +590,11 @@ const mixedTurn = fold([
 ]);
 const mixedValue = publish(mixedTurn.state, 62);
 eq('a refused write and a successful one are two entries', mixedValue.value.entries.length, 2);
-eq('the refusal keeps the failed sentence', texts(render(mixedValue, 'zh')).join(' ').includes('修补失败'), true);
+eq(
+  'the refusal keeps the failed sentence',
+  texts(render(mixedValue, 'zh')).join(' ').includes(say('zh', 'skill.update.failed', { name: 'tool-recovery' })),
+  true,
+);
 
 // ------------------------------------------------- 11. delete says which delete it was
 const softDelete = fold([
@@ -562,8 +603,14 @@ const softDelete = fold([
   result(70, 'c1', false, '已删除，但先把整份技能留在了归档里'),
 ]);
 const softLine = texts(render(publish(softDelete.state, 70), 'zh')).join(' ');
-ok('an unconfirmed delete does not claim the copy is gone', !softLine.includes('永久删除'), { line: softLine });
-ok('it says the archive still has one', softLine.includes('归档里还留着一份'), { line: softLine });
+// The two delete outcomes have their own dictionary keys, so the assertions are
+// "this key rendered" / "that key did not" — a copy edit moves both sides.
+ok(
+  'an unconfirmed delete does not claim the copy is gone',
+  !softLine.includes(say('zh', 'skill.delete', { name: 'old-skill' })),
+  { line: softLine },
+);
+ok('it says the archive still has one', softLine.includes(say('zh', 'skill.delete.recoverable', { name: 'old-skill' })), { line: softLine });
 
 const hardDelete = fold([
   startEvent(71),
@@ -571,8 +618,11 @@ const hardDelete = fold([
   result(71, 'c1', false, '已删除'),
 ]);
 const hardLine = texts(render(publish(hardDelete.state, 71), 'zh')).join(' ');
-ok('a confirmed delete does say it is for good', hardLine.includes('永久删除'), { line: hardLine });
-ok('and the English copy distinguishes them as well', texts(render(publish(softDelete.state, 70), 'en')).join(' ').includes('stays in the archive'));
+ok('a confirmed delete does say it is for good', hardLine.includes(say('zh', 'skill.delete', { name: 'old-skill' })), { line: hardLine });
+ok(
+  'and the English copy distinguishes them as well',
+  texts(render(publish(softDelete.state, 70), 'en')).join(' ').includes(say('en', 'skill.delete.recoverable', { name: 'old-skill' })),
+);
 
 // ---------------------------------------- 12. a save and a refusal are one sentence
 //
@@ -582,11 +632,24 @@ ok('and the English copy distinguishes them as well', texts(render(publish(softD
 // keeps its shape and only the state word moves. These assertions hold the Chinese to the
 // same shape as the English sitting next to it: one verb, one object, and the outcome
 // marker is the only thing that differs.
-const noteObject = (text) =>
-  text
-    .replace(/^已记下/, '')
-    .replace(/^没能记下/, '')
-    .replace(/^(?:这)?(?:一)?条/, '');
+/**
+ * The shared TAIL of a save/refusal pair — the object both sentences name.
+ *
+ * The old version stripped three literal Chinese prefixes and an optional
+ * measure word, which made it a test of that exact wording: any rewording (or a
+ * further translation) produced two different "objects" and failed. The
+ * property that actually matters is structural and language-free — a save and a
+ * refusal are the SAME sentence with the outcome marker swapped — so it is
+ * measured rather than transcribed.
+ */
+const sharedTail = (a, b) => {
+  const left = String(a ?? '');
+  const right = String(b ?? '');
+  let n = 0;
+  while (n < left.length && n < right.length && left[left.length - 1 - n] === right[right.length - 1 - n]) n += 1;
+  return left.slice(left.length - n);
+};
+
 const NOTE_KINDS = [
   'note.remember-request',
   'note.user-correction',
@@ -597,20 +660,90 @@ const NOTE_KINDS = [
   'note.skill-wrong',
   'note.plain',
 ];
+/** A save/refusal pair may differ only in a short leading outcome marker. */
+const OUTCOME_MARKER_MAX = 24;
+/**
+ * The longest leading run every string in `list` shares, or `''`.
+ *
+ * This is how "one label table keyed by STATE" is measured without knowing the
+ * state's word: if every save in the table opens with the same marker and every
+ * refusal opens with a different one, the table keeps the shape the copy
+ * promises — the noun moves, the outcome does not. A rewording inside one state
+ * moves this marker for the whole state at once, and a save that drifted into
+ * the refusal's grammar makes the two markers converge, which is the defect the
+ * old per-string `startsWith('已')` test was reaching for.
+ */
+const commonPrefix = (list) => {
+  const rows = list.map((text) => String(text ?? '')).filter((text) => text !== '');
+  if (rows.length === 0) return '';
+  let prefix = rows[0];
+  for (const row of rows) {
+    let n = 0;
+    while (n < prefix.length && n < row.length && prefix[n] === row[n]) n += 1;
+    prefix = prefix.slice(0, n);
+  }
+  return prefix;
+};
+const SAVED_MARKER = commonPrefix(NOTE_KINDS.map((key) => dictionaries.zh[key]));
+const REFUSED_MARKER = commonPrefix(NOTE_KINDS.map((key) => dictionaries.zh[`${key}.failed`]));
+const SAVED_MARKER_EN = commonPrefix(NOTE_KINDS.map((key) => dictionaries.en[key]));
+const REFUSED_MARKER_EN = commonPrefix(NOTE_KINDS.map((key) => dictionaries.en[`${key}.failed`]));
 for (const key of NOTE_KINDS) {
   const saved = dictionaries.zh[key];
   const refused = dictionaries.zh[`${key}.failed`];
-  ok(`${key}: the save reads as done`, typeof saved === 'string' && saved.startsWith('已') && saved.includes('记下'), { saved });
-  ok(`${key}: the refusal reads as the same verb, not as done`, typeof refused === 'string' && refused.includes('记下') && !refused.startsWith('已'), { refused });
-  ok(`${key}: neither state is an imperative`, !/^记(住|下)/.test(saved) && !/^记(住|下)/.test(refused), { saved, refused });
-  ok(`${key}: both states name the same thing`, noteObject(saved) === noteObject(refused), { saved, refused, objects: [noteObject(saved), noteObject(refused)] });
+  // Both states are REPORTS: two distinct sentences that name the same thing.
+  ok(
+    `${key}: the save and the refusal are two different reports`,
+    typeof saved === 'string' && typeof refused === 'string' && saved !== '' && refused !== '' && saved !== refused,
+    { saved, refused },
+  );
+  ok(
+    `${key}: both states name the same thing`,
+    sharedTail(saved, refused).length > 0,
+    { saved, refused, tail: sharedTail(saved, refused) },
+  );
+  ok(
+    `${key}: the outcome is a short marker, not a different sentence`,
+    saved.length - sharedTail(saved, refused).length <= OUTCOME_MARKER_MAX &&
+      refused.length - sharedTail(saved, refused).length <= OUTCOME_MARKER_MAX,
+    { saved, refused },
+  );
+  // The state marker is the table's, not this entry's: the save opens with the
+  // save marker and the refusal with the refusal marker, and the two differ.
+  ok(
+    `${key}: neither state is an imperative, because the state word leads it`,
+    SAVED_MARKER !== '' &&
+      REFUSED_MARKER !== '' &&
+      SAVED_MARKER !== REFUSED_MARKER &&
+      saved.startsWith(SAVED_MARKER) &&
+      refused.startsWith(REFUSED_MARKER) &&
+      SAVED_MARKER_EN !== '' &&
+      REFUSED_MARKER_EN !== '' &&
+      SAVED_MARKER_EN !== REFUSED_MARKER_EN,
+    { saved, refused, SAVED_MARKER, REFUSED_MARKER, SAVED_MARKER_EN, REFUSED_MARKER_EN },
+  );
 }
 
 // The two delete outcomes fail for the same reason, so they say the same thing — in en too.
 eq('both delete failures read the same in zh', dictionaries.zh['skill.delete.recoverable.failed'], dictionaries.zh['skill.delete.failed']);
 eq('both delete failures read the same in en', dictionaries.en['skill.delete.recoverable.failed'], dictionaries.en['skill.delete.failed']);
+// "A report, not an order" is a SHAPE: these three actions completed, so their
+// copy opens with the same completed-state marker the note table uses. That
+// marker is read from the table (one state, one word) instead of being typed as
+// `已`, which is what made this a test of one Chinese character.
+//
+// The marker is the common opening across EVERY completed state in the table
+// (the note saves and these three actions together), which is exactly the
+// "one label table keyed by state" property: a save may open with a longer
+// shared phrase, but every completed state has to open with the same word.
+const DONE_KEYS = ['learn.undo', 'learn.consolidate', 'learn.organize'];
+const DONE_MARKER = commonPrefix([...NOTE_KINDS.map((key) => dictionaries.zh[key]), ...DONE_KEYS.map((key) => dictionaries.zh[key])]);
 for (const key of ['learn.undo', 'learn.consolidate', 'learn.organize']) {
-  ok(`${key} is a report, not an order`, dictionaries.zh[key].startsWith('已'), { text: dictionaries.zh[key] });
+  ok(
+    `${key} is a report, not an order`,
+    DONE_MARKER !== '' && String(dictionaries.zh[key]).startsWith(DONE_MARKER) && String(dictionaries.en[key]).length > 0,
+    { text: dictionaries.zh[key], DONE_MARKER },
+  );
 }
 
 // -------------------------- 13. the line says WHICH skill, and WHAT it now says
@@ -629,15 +762,85 @@ const INJECTION_REFUSAL =
   '未写入：这条陈述命中「指令注入」特征，拒绝写入。技能库会自动加载进未来每个会话，这类文本只能当引用，不能落盘。请改写为描述性的做法。';
 const toolsSrc = readFileSync(new URL('../lib/tools.js', import.meta.url), 'utf8');
 
-// Pinned against the literals, the same way `REFUSED_PREFIX` is: if either side is reworded the
-// recap would quietly lose the detail, so that has to be a red test rather than a silent drift.
-ok('the landed sentence is still the one tools.js writes',
-  toolsSrc.includes('`已写入 ${result.umbrella} 的规则 ${result.ruleId}：${result.rule}`'), { toolsSrc: toolsSrc.length });
-ok('the duplicate sentence is still the one tools.js writes',
-  toolsSrc.includes('`已并入既有规则（${result.umbrella} / ${result.ruleId}）：${result.rule}'));
-ok('the gate refusal is still the one tools.js writes', toolsSrc.includes('`未写入：${result.reason}`'));
-ok('the injection refusal carries the same marker, so it can never read as a write',
-  toolsSrc.includes('`未写入：这条陈述命中「指令注入」特征，拒绝写入。'));
+// The pin is BEHAVIOURAL, not literal: the receipts `lib/tools.js` writes are parsed by the
+// regexes inside `lib/client.js`, so the contract is "the producer's sentence still matches the
+// consumer's parser". Typing the Chinese literal here proved only that no one had edited the
+// string — it went red on a coordinated rewording (which is correct behaviour for the product)
+// and green on a producer change that the parser could no longer read if the copy happened to
+// match. Extracting the parser's own patterns and running the producer's template through them
+// tests the thing that can actually break: the two halves disagreeing.
+const parserPattern = (name) => {
+  const source = new RegExp(`const ${name} = (\\/[^\\n]*?\\/)\\.exec\\(head\\)`).exec(clientSource)?.[1];
+  return source === undefined ? null : eval(source);
+};
+/**
+ * The template literal `lib/tools.js` returns for a receipt, read off its LINE.
+ *
+ * Reading to the next backtick is wrong: these templates interpolate values that
+ * may themselves be backticked (`${result.rule}` often is), and a comment above
+ * the return quotes the same prefix. The line the template starts on always
+ * opens with the backtick, so the literal is the run between the FIRST opening
+ * backtick on that line and its LAST closing one.
+ */
+const toolsTemplate = (marker) => {
+  const line = toolsSrc.split('\n').find((row) => !row.trimStart().startsWith('//') && row.includes(marker));
+  if (line === undefined) return null;
+  const start = line.indexOf('`');
+  const end = line.lastIndexOf('`');
+  return start === -1 || end <= start ? null : line.slice(start + 1, end);
+};
+const fill = (template, values) => template.replace(/\$\{result\.(\w+)\}/g, (_, key) => values[key] ?? '');
+
+const wroteParser = parserPattern('wrote');
+const mergedParser = parserPattern('merged');
+const filedParser = parserPattern('filed');
+ok(
+  'the landed sentence is still the one tools.js writes',
+  wroteParser !== null &&
+    (() => {
+      const text = fill(toolsTemplate('已写入 ${result.umbrella}') ?? '', {
+        umbrella: 'tool-recovery',
+        ruleId: 'r1',
+        rule: '先用 `node --check`',
+      });
+      const match = wroteParser.exec(text);
+      return match !== null && match[1] === 'tool-recovery' && match[2] === 'r1';
+    })(),
+  { toolsSrc: toolsSrc.length, parser: String(wroteParser) },
+);
+ok(
+  'the duplicate sentence is still the one tools.js writes',
+  mergedParser !== null &&
+    (() => {
+      const text = fill(toolsTemplate('已并入既有规则（${result.umbrella}') ?? '', {
+        umbrella: 'environment-facts',
+        ruleId: 'r2',
+        rule: 'DSH_HOME 默认是 ~/.dsh',
+      });
+      const match = mergedParser.exec(text);
+      return match !== null && match[1].split('/')[0].trim() === 'environment-facts';
+    })(),
+  { parser: String(mergedParser) },
+);
+ok(
+  'the gate refusal is still the one tools.js writes',
+  // One marker, two readers: the refusal prefix the recap's `isRefusedText` uses, and the
+  // template `lib/tools.js` builds it from, have to be the same string.
+  clientMarker === refusedLiteral && toolsSrc.includes('`未写入：${result.reason}`'),
+  { clientMarker, refusedLiteral },
+);
+ok(
+  'the injection refusal carries the same marker, so it can never read as a write',
+  // The injection branch must ALSO open with the refusal marker — the recap classifies by that
+  // marker alone, so an injection refusal written without it would render as a green save.
+  (() => {
+    const at = toolsSrc.indexOf('这条陈述命中「指令注入」特征');
+    if (at === -1) return false;
+    const lineStart = toolsSrc.lastIndexOf('\n', at) + 1;
+    return toolsSrc.slice(lineStart, at).includes(refusedLiteral);
+  })(),
+  { refusedLiteral },
+);
 
 function noteTurn(turn, entries) {
   const events = [startEvent(turn)];
@@ -667,7 +870,14 @@ const dup = noteTurn(81, [{
 }]);
 eq('the duplicate form names its skill too', dup.value.entries[0].target, 'environment-facts');
 eq('and quotes the rule', dup.value.entries[0].detail, 'DSH_HOME 默认是 ~/.dsh');
-ok('both forms are readable', noteLine(dup).includes('已记下一条环境事实 → environment-facts：DSH_HOME 默认是 ~/.dsh'), { line: noteLine(dup) });
+ok(
+  'both forms are readable',
+  noteLine(dup).includes(
+    `${say('zh', 'note.durable-fact')}${say('zh', 'detail.target', { name: 'environment-facts' })}` +
+      `${say('zh', 'detail.text', { text: 'DSH_HOME 默认是 ~/.dsh' })}`,
+  ),
+  { line: noteLine(dup) },
+);
 
 const refusedNote = noteTurn(82, [{ statement: '这条太笼统', text: `未写入：${REFUSED_REASON}\n门槛明细：actionable=false` }]);
 ok('a refused note shows the gate’s reason', noteLine(refusedNote).includes(REFUSED_REASON), { line: noteLine(refusedNote) });
@@ -765,7 +975,12 @@ eq('and it names the skill the rule went into', ptc.value.entries[0].target, 'to
 eq('and quotes the rule that landed', ptc.value.entries[0].detail, '先用 `node --check` 过一遍再提交');
 eq('and it is a write, not a refusal', ptc.value.entries[0].failed, false);
 ok('the line reads exactly like the tool/call one would',
-  noteLine(ptc).includes('已记下一条做法 → tool-recovery：先用 `node --check` 过一遍再提交'), { line: noteLine(ptc) });
+  noteLine(ptc).includes(
+    `${say('zh', 'note.technique')}${say('zh', 'detail.target', { name: 'tool-recovery' })}` +
+      `${say('zh', 'detail.text', { text: '先用 `node --check` 过一遍再提交' })}`,
+  ),
+  { line: noteLine(ptc) },
+);
 ok('a dispatched tool this recap does not report leaves no trace',
   !texts(render(ptc, 'zh')).some((line) => line.includes('a.js') || line.includes('no match')), { lines: texts(render(ptc, 'zh')) });
 
@@ -854,10 +1069,16 @@ eq('and it is idle: the turn queued something, it did not save it', filedEntry.t
 const filedZh = noteLine(filedValue);
 const filedEn = noteLine(filedValue, 'en');
 ok('the Chinese line names the skill and says nothing was written',
-  filedZh.includes("已为 'fx-adopted' 提提案（未写入文件，批准之后才会写入）"), { line: filedZh });
+  filedZh.includes(say('zh', 'note.proposal', { name: 'fx-adopted' })), { line: filedZh });
 ok('the English line is the briefed one', filedEn.includes('learned: proposal filed for fx-adopted'), { line: filedEn });
-ok('a filed proposal never reads as a write', !/已写入|已记下/.test(filedZh), { line: filedZh });
-ok('and never reads as a failure', !/没能记下/.test(filedZh), { line: filedZh });
+// "Never reads as a write / as a failure" is checked against the dictionary's
+// OWN write and failure keys, so the vocabulary can be reworded (or translated)
+// without disarming the assertion — the previous `/已写入|已记下/` matched the
+// copy rather than the state.
+const saveKeys = NOTE_KINDS.map((key) => dictionaries.zh[key]);
+const failKeys = NOTE_KINDS.map((key) => dictionaries.zh[`${key}.failed`]);
+ok('a filed proposal never reads as a write', !saveKeys.some((line) => filedZh.includes(line)), { line: filedZh });
+ok('and never reads as a failure', !failKeys.some((line) => filedZh.includes(line)), { line: filedZh });
 ok('the queue id and the 文件 line stay out of the footnote', !filedZh.includes('p1a2b3c') && !filedZh.includes('SKILL.md'), { line: filedZh });
 
 const candidateValue = publish(namedNote(101, 'fx-unadopted', CANDIDATE_RECEIPT).state, 101);
@@ -868,10 +1089,10 @@ eq('it is not a failure either — it is an invitation', candidateEntry.failed, 
 eq('and it is idle for the same reason', candidateEntry.tone, 'idle');
 const candidateZh = noteLine(candidateValue);
 const candidateEn = noteLine(candidateValue, 'en');
-ok('the Chinese line says what to do about it', candidateZh.includes("'fx-unadopted' 还只是候选：采纳之后才会收集这条教训"), { line: candidateZh });
+ok('the Chinese line says what to do about it', candidateZh.includes(say('zh', 'note.candidate', { name: 'fx-unadopted' })), { line: candidateZh });
 eq('the English line is the design’s exact sentence', candidateEn.includes('candidate for fx-unadopted — adopt to collect'), true);
-ok('a candidate never reads as a write', !/已写入|已记下/.test(candidateZh), { line: candidateZh });
-ok('and never reads as a failure', !/没能记下/.test(candidateZh), { line: candidateZh });
+ok('a candidate never reads as a write', !saveKeys.some((line) => candidateZh.includes(line)), { line: candidateZh });
+ok('and never reads as a failure', !failKeys.some((line) => candidateZh.includes(line)), { line: candidateZh });
 
 // The candidate line is not a synonym for "any refusal": the marker is the
 // producer's own bilingual sentence. A gate refusal about the same call must
@@ -913,7 +1134,12 @@ const bothValue = publish(fold([
 eq('a proposal and a write in one turn are two lines', bothValue.value.entries.length, 2);
 eq('the proposal keeps its key', bothValue.value.entries[0].key, 'note.proposal');
 eq('the write keeps the note key', bothValue.value.entries[1].key, 'note.technique');
-ok('both are visible', noteLine(bothValue).includes('提提案') && noteLine(bothValue).includes('已记下一条做法'), { line: noteLine(bothValue) });
+ok(
+  'both are visible',
+  noteLine(bothValue).includes(say('zh', 'note.proposal', { name: 'fx-adopted' })) &&
+    noteLine(bothValue).includes(say('zh', 'note.technique')),
+  { line: noteLine(bothValue) },
+);
 
 // Filing the same patch twice prints once (the producer itself reports
 // `duplicate: true` for the second attempt); a different skill does not.

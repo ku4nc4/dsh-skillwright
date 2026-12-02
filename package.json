@@ -49,6 +49,7 @@
     "cordis.patch.yml",
     "icon.svg",
     "README.md",
+    "README-FORK.md",
     "LICENSE"
   ],
   "scripts": {
