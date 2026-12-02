@@ -4286,6 +4286,11 @@ start('remote face — the five panel methods the sidebar calls');
   eq('the plugin\u2019s own skill cannot be adopted', refusedProtected.ok, false);
   eq('and the refusal says so', refusedProtected.reason, 'protected');
   eq('an empty name is refused', face.service.setAdopted('', true).reason, 'bad-name');
+  // Fail closed on a malformed consent value: `adopted === true` would read a
+  // string or a number as WITHDRAWAL, and a client bug would unadopt the library.
+  eq('a non-boolean consent value is refused', face.service.setAdopted('fx-face-original', 'true').reason, 'bad-request');
+  eq('and the malformed call changed nothing', managed.isAdopted('fx-face-original'), false);
+  eq('a missing consent value is refused too', face.service.setAdopted('fx-face-original').reason, 'bad-request');
   eq('a name that does not exist is refused instead of inventing a record', face.service.setAdopted('fx-face-absent', true).reason, 'missing');
   eq('and no record was invented for it', managed.facts('fx-face-absent'), null);
   // A storage layer that answers "no" without throwing: the read-back is the
