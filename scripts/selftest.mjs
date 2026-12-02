@@ -22,7 +22,7 @@
  */
 
 import { execFileSync } from 'node:child_process';
-import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { basename, dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -1294,10 +1294,11 @@ start('propose — adopted-only diffs applied as textual patches');
 start('producer — adopted skills get proposals, not rewrites');
 {
   const home = makeHome('producer');
-  const { skills, managed, proposals, review } = makeWorld(home);
+  const world = makeWorld(home);
+  const { skills, managed, proposals, review, store, tools } = world;
   const fixturePath = fileURLToPath(new URL('../test-fixtures/library/fx-library-original/SKILL.md', import.meta.url));
   const fixtureText = readFileSync(fixturePath, 'utf8');
-  /** Install a copy of the real library fixture under a new name. */
+  /** Install a copy of the real library fixture under a new name (no `## 规则`). */
   const putSkill = (rootHome, name) => {
     const dir = join(rootHome, 'skills', name);
     mkdirSync(dir, { recursive: true });
@@ -1305,10 +1306,39 @@ start('producer — adopted skills get proposals, not rewrites');
     writeFileSync(join(dir, 'SKILL.md'), text, 'utf8');
     return { dir, file: join(dir, 'SKILL.md'), text };
   };
+  /** A library-shaped skill that already has a rules section and a later one. */
+  const putSectionSkill = (rootHome, name) => {
+    const dir = join(rootHome, 'skills', name);
+    mkdirSync(dir, { recursive: true });
+    const text = [
+      '---',
+      `name: ${name}`,
+      'description: 带一个规则段和一个后续小节的测试技能',
+      'metadata:',
+      '  source: manual',
+      '  verified: "2026-01-01"',
+      '  tier: library',
+      'disable-model-invocation: true',
+      '---',
+      '',
+      '# 带规则的技能',
+      '',
+      '## 规则',
+      '',
+      '- 既有规则先留着。 <!-- r:keep0001 -->',
+      '',
+      '## 备注',
+      '',
+      '这一段不是规则，追加不能落进来。',
+      '',
+    ].join('\n');
+    writeFileSync(join(dir, 'SKILL.md'), text, 'utf8');
+    return { dir, file: join(dir, 'SKILL.md'), text };
+  };
   // Carries a concrete handle (`SKILL.md`) because `remember` runs the same
   // actionability gate as every other write path; the producer is downstream of
   // that gate, not a way around it.
-  const RULE = '采纳之后的技能只收提案：把规则追加到 `SKILL.md` 正文末尾，frontmatter 一个键都不动';
+  const RULE = '采纳之后的技能只收提案：把规则插进 `## 规则` 段，frontmatter 一个键都不动';
 
   // --- the unadopted target: a candidate, and no write ---------------------
   const unadopted = putSkill(home, 'fx-producer-unadopted');
@@ -1326,7 +1356,27 @@ start('producer — adopted skills get proposals, not rewrites');
   check('the unadopted skill is byte-identical', readFileSync(unadopted.file).equals(unadoptedBytes));
   eq('and nothing was queued for it', proposals.list().length, 0);
 
-  // --- the adopted user-authored target: one proposal, zero bytes changed ---
+  // Consent is checked BEFORE the file is touched: an unadopted target answers
+  // `candidate` even when its SKILL.md cannot be read, because the read error is
+  // not the fact the caller needs. An ADOPTED unreadable target does report it.
+  const unreadableDir = join(home, 'skills', 'fx-producer-unreadable');
+  mkdirSync(join(unreadableDir, 'SKILL.md'), { recursive: true });
+  eq(
+    'an unadopted unreadable target is still a candidate, not a read error',
+    review.proposeFor({ name: 'fx-producer-unreadable', rule: RULE, session: 's-producer' }).reason,
+    'unadopted',
+  );
+  managed.setAdopted('fx-producer-unreadable', true);
+  eq(
+    'but an adopted unreadable target reports the read failure',
+    review.proposeFor({ name: 'fx-producer-unreadable', rule: RULE, session: 's-producer' }).reason,
+    'unreadable',
+  );
+
+  // --- adopted + no `## 规则`: the section is CREATED ----------------------
+  // The real library is this case: 243 skills, 0 carry `## 规则`, 240 carry some
+  // other `## ` section. A rule anchored at literal EOF is invisible to
+  // readRules/historyOf/undo/budget, so the producer creates the section.
   const adopted = putSkill(home, 'fx-producer-adopted');
   managed.setAdopted('fx-producer-adopted', true);
   const adoptedBytes = readFileSync(adopted.file);
@@ -1353,12 +1403,18 @@ start('producer — adopted skills get proposals, not rewrites');
   const added = String(row.diff)
     .split('\n')
     .filter((line) => line.startsWith('+') && !line.startsWith('+++'));
-  const addedLine = added[0] || '';
-  eq('the patch adds exactly one line', added.length, 1);
-  check(
-    'and that line is the rendered rule with its anchor',
-    addedLine.startsWith('+- ') && addedLine.includes(RULE) && /<!-- r:[a-z0-9]+ -->$/.test(addedLine),
-    addedLine,
+  check('the diff creates the `## 规则` heading', added.includes('+## 规则'), added.join('\n'));
+  const ruleAdded = added.find((line) => line.startsWith('+- ') && line.includes(RULE)) || '';
+  check('and adds the rule as one rendered bullet with its anchor', /^\+- .*<!-- r:[a-z0-9]+ -->$/.test(ruleAdded), ruleAdded);
+
+  // Filing the same patch against the same base is the SAME proposal — and it
+  // must not append a second lesson row either.
+  const twice = review.proposeFor({ name: 'fx-producer-adopted', rule: RULE, session: 's-producer' });
+  eq('the same patch against the same base is one proposal', twice.duplicate, true);
+  eq(
+    'and filing it twice records one lesson, not two',
+    store.readLessons().filter((lesson) => lesson.umbrella === 'fx-producer-adopted' && lesson.action === 'propose').length,
+    1,
   );
 
   // Not just "it applies": the point of a diff is that the parts nobody reviewed
@@ -1376,13 +1432,68 @@ start('producer — adopted skills get proposals, not rewrites');
     parseFrontmatter(afterText).meta.description,
     parseFrontmatter(adopted.text).meta.description,
   );
-  check('the original body is a prefix of the result: appended, not rebuilt', afterText.startsWith(adopted.text));
+  check('the untouched body is a prefix of the result', afterText.startsWith(adopted.text.trimEnd()));
+  check(
+    'the created section has the conventional shape',
+    afterText.includes('\n\n## 规则\n\n- ') && /<!-- r:[a-z0-9]+ -->\n$/.test(afterText),
+    afterText.slice(-160),
+  );
+  // THE assertion the controller asked for: the plugin's own rule machinery
+  // reads the appended rule back. Literal-EOF anchoring makes this zero.
+  const visible = skills.readRules('fx-producer-adopted');
+  const visibleRule = visible[0] || { id: '', raw: '' };
+  eq('readRules reads the applied rule back', visible.length, 1);
+  eq('with the sentence that was filed', parseRuleLine(visibleRule.raw).text, RULE);
+  check('and a stable rule id', /^[a-z0-9]{6,10}$/.test(String(visibleRule.id)), visibleRule.id);
+  eq('historyOf sees it too', review.historyOf('fx-producer-adopted').rules.length, 1);
+  const undone = review.undoRule('fx-producer-adopted', visibleRule.id);
+  eq('undoRule removes the rule it just wrote', undone.ok, true);
+  eq('and nothing is left in the rules section', skills.readRules('fx-producer-adopted').length, 0);
+
+  // --- adopted + an existing `## 规则`: the rule goes INSIDE it ------------
+  const section = putSectionSkill(home, 'fx-producer-section');
+  managed.setAdopted('fx-producer-section', true);
+  const sectionFiled = review.remember({
+    statement: RULE,
+    kind: SIGNAL.TECHNIQUE,
+    umbrella: 'fx-producer-section',
+    source: 'note',
+    session: 's-producer',
+  });
+  eq('a skill with its own rules section files a proposal', sectionFiled.ok, true);
+  const sectionRow = proposals.get(sectionFiled.id || '') || {};
+  const sectionAdded = String(sectionRow.diff)
+    .split('\n')
+    .filter((line) => line.startsWith('+') && !line.startsWith('+++'));
+  eq('that patch adds exactly one line', sectionAdded.length, 1);
+  check('and it is the rule bullet', sectionAdded[0].startsWith('+- ') && sectionAdded[0].includes(RULE), sectionAdded[0]);
+  eq('the proposal applies', skills.applyProposal({ id: sectionFiled.id }).ok, true);
+  const afterSection = readFileSync(section.file, 'utf8');
+  const sectionRules = skills.readRules('fx-producer-section');
+  eq('readRules sees both the old rule and the appended one', sectionRules.length, 2);
+  eq('the old rule is untouched', sectionRules[0].id, 'keep0001');
+  // Guarded reads: a missing rule is a FAILURE to report, not a TypeError that
+  // aborts the whole section (the mutation that anchors at EOF must be readable).
+  const newSectionRule = sectionRules[1] || { id: '', raw: '', text: '' };
+  eq('and the new one is last', parseRuleLine(newSectionRule.raw).text, RULE);
+  check(
+    'the rule sits before the following `##` section',
+    afterSection.indexOf(RULE) < afterSection.indexOf('## 备注') && afterSection.indexOf(RULE) > afterSection.indexOf('## 规则'),
+  );
+  eq(
+    'and the following section is byte-identical',
+    afterSection.slice(afterSection.indexOf('## 备注')),
+    section.text.slice(section.text.indexOf('## 备注')),
+  );
+  const sectionUndone = review.undoRule('fx-producer-section', newSectionRule.id);
+  eq('undoRule addresses the appended rule, not its neighbour', sectionUndone.ok, true);
+  eq('and the pre-existing rule survives', skills.readRules('fx-producer-section').map((rule) => rule.id).join(','), 'keep0001');
 
   // --- a target the loop created may be updated directly -------------------
   const loop = skills.create({
     name: 'fx-producer-loop-made',
     description: 'loop 自己建的技能可以被自己更新',
-    body: '# loop made\n\n## 规则\n\n- 第一条由 create 写下的规则。\n',
+    body: '# loop made\n\n## 规则\n\n- 第一条由 create 写下的规则。 <!-- r:first001 -->\n',
     language: 'zh',
     provenance: { source: 'learn' },
   });
@@ -1402,8 +1513,89 @@ start('producer — adopted skills get proposals, not rewrites');
   eq('no proposal was filed for it', proposals.list().some((item) => item.name === 'fx-producer-loop-made'), false);
   const afterLoop = readFileSync(loop.path, 'utf8');
   check('the rule is in the file', afterLoop.includes(loopRule));
-  check('and the existing file was appended to, not rebuilt', afterLoop.startsWith(beforeLoop));
+  check('and the untouched part is a prefix of the result', afterLoop.startsWith(beforeLoop.trimEnd()));
   check('its metadata block survives the direct write', /^metadata:\n {2}source: learn\n/m.test(afterLoop));
+  eq('readRules sees the directly appended rule', skills.readRules('fx-producer-loop-made').length, 2);
+  eq('and the budget counts it', direct.budget, 2);
+  eq('a normal append is not over the ceiling', direct.overBudget, false);
+  eq('the sidecar rule count moved with the write', managed.facts('fx-producer-loop-made').rules, 2);
+  eq('and the direct rule is undoable by its own id', review.undoRule('fx-producer-loop-made', direct.ruleId).ok, true);
+  eq('leaving the original rule', skills.readRules('fx-producer-loop-made').map((rule) => rule.id).join(','), 'first001');
+
+  // The ceiling is REPORTED, not enforced — a named append is an edit, exactly
+  // like an applied patch, and 116 of the 243 real skills already exceed it.
+  const big = skills.create({
+    name: 'fx-producer-big',
+    description: '正文已超过伞形技能字符上限的技能',
+    body: `# 大技能\n\n## 规则\n\n- 既有规则。 <!-- r:big0001 -->\n\n${'这一段只是正文填充。'.repeat(1200)}\n`,
+    language: 'zh',
+    provenance: { source: 'learn' },
+  });
+  eq('the over-ceiling fixture exists', big.ok, true);
+  const bigDirect = review.proposeFor({ name: 'fx-producer-big', rule: '超过上限也要如实报告：`bodyChars` 不是常量', session: 's-producer' });
+  eq('an append past the ceiling is still written', bigDirect.ok, true);
+  eq('and reports overBudget truthfully', bigDirect.overBudget, true);
+  check('with a warning that names the ceiling', String(bigDirect.warning).includes('9000'), bigDirect.warning);
+
+  // --- the direct branch keeps the atomic writer's invariants -------------
+  // Mirror of the apply-path pair (selftest "I5"): a 0600 SKILL.md must not come
+  // back 0644, and a symlink must not be materialised into a regular file.
+  const mode = skills.create({
+    name: 'fx-producer-mode',
+    description: '直接追加必须保住文件权限',
+    body: '# mode\n\n## 规则\n\n- 第一条。 <!-- r:mode0001 -->\n',
+    language: 'zh',
+    provenance: { source: 'learn' },
+  });
+  eq('the mode fixture exists', mode.ok, true);
+  chmodSync(mode.path, 0o600);
+  const modeDirect = review.proposeFor({ name: 'fx-producer-mode', rule: '直接追加之后 `chmod 600` 还得是 600', session: 's-producer' });
+  eq('the direct append lands on a 0600 file', modeDirect.ok, true);
+  eq('and the mode is preserved', statSync(mode.path).mode & 0o777, 0o600);
+  check('the rule is there as well', readFileSync(mode.path, 'utf8').includes('`chmod 600`'));
+
+  const linkSkill = skills.create({
+    name: 'fx-producer-link',
+    description: '符号链接的 SKILL.md 不能被换成普通文件',
+    body: '# link\n\n## 规则\n\n- 第一条。 <!-- r:link0001 -->\n',
+    language: 'zh',
+    provenance: { source: 'learn' },
+  });
+  eq('the symlink fixture exists', linkSkill.ok, true);
+  const linkDirPath = dirname(linkSkill.path);
+  const linkTarget = join(home, 'elsewhere', 'producer-link.md');
+  mkdirSync(dirname(linkTarget), { recursive: true });
+  renameSync(linkSkill.path, linkTarget);
+  symlinkSync(linkTarget, linkSkill.path);
+  const linkTargetBefore = readFileSync(linkTarget, 'utf8');
+  const linkDirect = review.proposeFor({ name: 'fx-producer-link', rule: '符号链接的 `SKILL.md` 不该被直接写入', session: 's-producer' });
+  eq('a symlinked SKILL.md is refused, not materialised', linkDirect.reason, 'symlinked');
+  eq('the link is still a link', lstatSync(linkSkill.path).isSymbolicLink(), true);
+  eq('and its target is untouched', readFileSync(linkTarget, 'utf8'), linkTargetBefore);
+  check('and no regular file appeared beside it', !existsSync(join(linkDirPath, 'SKILL.md.tmp')));
+
+  // --- the model-facing receipt tells the truth ---------------------------
+  // `learn action=note` used to print `已写入 ${result.umbrella} 的规则` for every
+  // ok result; a filed proposal has no `umbrella`, so the model was told a write
+  // had landed — with a literal `undefined` in the sentence — while the file was
+  // untouched. Live as soon as targeting is widened, so pinned now.
+  const receipt = putSkill(home, 'fx-producer-receipt');
+  managed.setAdopted('fx-producer-receipt', true);
+  const receiptBytes = readFileSync(receipt.file);
+  const receiptText = String(
+    await call(tools.learn, {
+      action: 'note',
+      statement: RULE,
+      kind: 'technique',
+      umbrella: 'fx-producer-receipt',
+      session: 's-receipt',
+    }),
+  );
+  check('the tool receipt does not say undefined', !receiptText.includes('undefined'), receiptText);
+  check('and does not claim a write', !receiptText.includes('已写入'), receiptText);
+  check('it says a proposal was filed and nothing was written', /已提提案（未写入文件）/.test(receiptText) && /proposal filed/.test(receiptText), receiptText);
+  check('the target really is unchanged', readFileSync(receipt.file).equals(receiptBytes));
+  eq('and the queue holds the proposal', proposals.list({ status: 'pending' }).filter((item) => item.name === 'fx-producer-receipt').length, 1);
 
   // --- a lesson with no target skill is created through the funnel ---------
   const createWorld = makeWorld(makeHome('producer-create'));
@@ -1432,33 +1624,27 @@ start('producer — adopted skills get proposals, not rewrites');
   //
   // `store.withLock` is NOT reentrant, and BOTH effects this producer needs take
   // it: `proposals.add` (through `updateProposals`) and `skills.create` (through
-  // `setAdopted`). Filing or creating inside `remember`'s rule-write transaction
-  // would spin for the whole lock timeout and then throw. So this world runs with
-  // a 200 ms timeout and counts nesting depth: a second acquisition would both
-  // exceed the timeout and be recorded here.
+  // `setAdopted`). Patching `store.withLock` cannot observe the queue write —
+  // `updateProposals` takes storage's INTERNAL lock — so the observable facts
+  // are: the queue write is reached with no lock held, filing succeeds under a
+  // 200 ms timeout, and the same filing deliberately wrapped in the lock dies.
   const lockHome = makeHome('producer-lock');
   const lockWorld = makeWorld(lockHome, { lockTimeoutMs: 200 });
-  let depth = 0;
-  let maxDepth = 0;
-  const realWithLock = lockWorld.store.withLock;
-  lockWorld.store.withLock = (fn, options) => {
-    depth += 1;
-    maxDepth = Math.max(maxDepth, depth);
-    try {
-      return realWithLock(fn, options);
-    } finally {
-      depth -= 1;
-    }
-  };
   putSkill(lockHome, 'fx-producer-lock');
   lockWorld.managed.setAdopted('fx-producer-lock', true);
+  let lockHeldAtQueueWrite = null;
+  const realUpdateProposals = lockWorld.store.updateProposals;
+  lockWorld.store.updateProposals = (mutator) => {
+    lockHeldAtQueueWrite = existsSync(lockWorld.store.files.lock);
+    return realUpdateProposals(mutator);
+  };
   const lockFiled = lockWorld.review.proposeFor({
     name: 'fx-producer-lock',
     rule: '持锁时别在事务里再调 `withLock`，否则等到超时就抛错',
     session: 's-lock',
   });
   eq('filing succeeds with a lock timeout shorter than one spin', lockFiled.ok, true);
-  eq('and the queue write never nests inside another acquisition', maxDepth, 1);
+  eq('and the queue write is reached with no lock held', lockHeldAtQueueWrite, false);
   const lockCreated = lockWorld.review.remember({
     statement: '用户要求：以后跑 `pnpm run build` 之前先 `pnpm run typecheck`，别直接构建。',
     kind: SIGNAL.REMEMBER_REQUEST,
@@ -1466,7 +1652,19 @@ start('producer — adopted skills get proposals, not rewrites');
     session: 's-lock',
   });
   eq('creating a missing umbrella also stays outside the rule transaction', lockCreated.ok, true);
-  eq('and still never nests a lock', maxDepth, 1);
+  let wrappedError = '';
+  try {
+    lockWorld.store.withLock(() =>
+      lockWorld.review.proposeFor({
+        name: 'fx-producer-lock',
+        rule: '再来一条：把 `withLock` 套在提提案外面，一定会等超时',
+        session: 's-lock',
+      }),
+    );
+  } catch (error) {
+    wrappedError = String(error && error.message);
+  }
+  check('a filing wrapped in the held lock dies on the lock, not silently', wrappedError.includes('无法获取技能库写锁'), wrappedError);
 
   // --- the producer's refusals --------------------------------------------
   eq(
