@@ -4842,6 +4842,80 @@ start('host — the guard refuses the wrong door and the nudge stays quiet when 
   );
   check('a skill this plugin owns is refused in the shared root too', typeof denies('write', { file_path: join(flat, 'mine', 'SKILL.md') }) === 'string');
   check('so is a built-in', typeof denies('write', { file_path: join(flat, 'durable-preferences', 'SKILL.md') }) === 'string');
+  // `apply_patch` is the primary file-mutation tool in this harness and its
+  // body NAMES its targets, so it is path-addressable and belongs behind the
+  // same fence. All four header shapes carry a path, and a mixed patch is
+  // refused if ANY of them is a skill file.
+  const patchBody = (...lines) => ['*** Begin Patch', ...lines, '*** End Patch'].join('\n');
+  check(
+    'apply_patch that updates a skill file is refused',
+    typeof denies('apply_patch', { input: patchBody(`*** Update File: ${join(learned, 'x', 'SKILL.md')}`, '@@', '-a', '+b') }) === 'string',
+  );
+  check(
+    'apply_patch that adds a skill file is refused',
+    typeof denies('apply_patch', { input: patchBody(`*** Add File: ${join(learned, 'new-skill', 'SKILL.md')}`, '+# x') }) === 'string',
+  );
+  check(
+    'apply_patch that deletes a skill file is refused',
+    typeof denies('apply_patch', { input: patchBody(`*** Delete File: ${join(userSkill, 'SKILL.md')}`) }) === 'string',
+  );
+  check(
+    'apply_patch that moves a file onto a skill path is refused',
+    typeof denies('apply_patch', {
+      input: patchBody(`*** Update File: ${join(home, 'draft.md')}`, `*** Move to: ${join(learned, 'x', 'SKILL.md')}`),
+    }) === 'string',
+  );
+  check(
+    'a mixed patch is refused when any target is a skill file',
+    typeof denies('apply_patch', {
+      input: patchBody(
+        `*** Update File: ${join(home, 'notes.md')}`,
+        `*** Update File: ${join(learned, 'x', 'SKILL.md')}`,
+        '@@',
+        '-a',
+        '+b',
+      ),
+    }) === 'string',
+  );
+  check(
+    'an apply_patch relative target is resolved against the session workspace',
+    typeof guardSkillWrites(
+      {
+        name: 'apply_patch',
+        arguments: { input: patchBody('*** Add File: skills/x/SKILL.md', '+# x') },
+        agent: { session: { header: { cwd: home } } },
+      },
+      { skills, managed },
+    ) === 'string',
+  );
+  check(
+    'a patch touching only references/ and the inbox is allowed',
+    allows('apply_patch', {
+      input: patchBody(
+        `*** Update File: ${join(userSkill, 'references', 'notes.md')}`,
+        '@@',
+        '-a',
+        '+b',
+        `*** Update File: ${join(learned, '_inbox.md')}`,
+        '@@',
+        '-a',
+        '+b',
+      ),
+    }),
+  );
+  check('an apply_patch with no body is not guessed at', allows('apply_patch', {}));
+  check(
+    'the apply_patch refusal names the tool, the file and the sanctioned tool',
+    (() => {
+      const text = String(denies('apply_patch', { input: patchBody(`*** Delete File: ${join(learned, 'x', 'SKILL.md')}`) }));
+      return (
+        text.includes('learn_skill_manage') &&
+        /[\u4e00-\u9fff]/.test(text) &&
+        text.includes('apply_patch') &&
+        text.includes(join(learned, 'x', 'SKILL.md'))
+      );
+    })(),
+  );
   // Adoption is NOT the rule: the guard denies the FILE SHAPE. An unadopted
   // skill the user wrote is still a skill, and editing it through the generic
   // tools would make the ledger and the backups conditional on bookkeeping the
