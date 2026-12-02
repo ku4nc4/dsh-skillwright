@@ -31,7 +31,7 @@ import { CONFIG_SHAPE, normalizeConfig } from '../lib/config.js';
 import { createCurator } from '../lib/curator.js';
 import { makeExtractor } from '../lib/extract.js';
 import { createGraph } from '../lib/graph.js';
-import { DISCIPLINE_SECTION, RULE_EXCERPT_MAX_CHARS, createHostHooks, guardSkillWrites, isInside, normalizePath, queueNudge, ruleExcerpt } from '../lib/host.js';
+import { DISCIPLINE_SECTION, GUARD_EXEMPT_ROOT_FILES, GUARD_EXEMPT_SKILL_DIRS, RULE_EXCERPT_MAX_CHARS, createHostHooks, guardSkillWrites, isInside, normalizePath, queueNudge, ruleExcerpt } from '../lib/host.js';
 import { migrateOwnSkills, optionalSkillsService, pickSurvivor, probeLearnedRoot } from '../lib/index.js';
 import { createManaged } from '../lib/managed.js';
 import { LEARNED_PROVIDER, LEARNED_RANK, createLearnedProvider, registerLearnedProvider } from '../lib/provider.js';
@@ -4753,6 +4753,22 @@ start('host — the guard refuses the wrong door and the nudge stays quiet when 
   const flat = join(home, 'skills');
   managed.claim('mine', { kind: 'umbrella', source: 'test', file: join(flat, 'mine', 'SKILL.md') });
 
+  // Real files, because the interesting half of this task is the WORKFLOW the
+  // guard must not break: `_inbox.md` is where AGENTS.md requires a lesson to
+  // land the moment it happens, and `references/` + `assets/` are the siblings
+  // `skillctl slim` moves sections into. With Task 4's one-root library, a
+  // guard that refused everything under the root would forbid exactly those.
+  const userSkill = join(learned, 'zz-user-probe');
+  for (const dir of ['references', 'assets', 'scripts']) mkdirSync(join(userSkill, dir), { recursive: true });
+  writeFileSync(join(userSkill, 'SKILL.md'), '---\nname: zz-user-probe\ndescription: 用户自己写的技能\n---\n\n# 用户正文\n', 'utf8');
+  writeFileSync(join(userSkill, 'references', 'notes.md'), '# 参考\n', 'utf8');
+  writeFileSync(join(userSkill, 'references', 'SKILL.md'), '# 参考里的示例，不是技能本体\n', 'utf8');
+  writeFileSync(join(userSkill, 'assets', 'logo.png'), 'png', 'utf8');
+  writeFileSync(join(userSkill, 'scripts', 'run.sh'), '#!/bin/sh\n', 'utf8');
+  writeFileSync(join(userSkill, 'SKILL.md.bak.20260101'), '旧版本\n', 'utf8');
+  writeFileSync(join(learned, '_inbox.md'), '', 'utf8');
+  writeFileSync(join(learned, '_curator_state.json'), '{}\n', 'utf8');
+
   const denies = (name, args) => guardSkillWrites({ name, arguments: args }, { skills, managed });
   const allows = (name, args) => denies(name, args) === undefined;
 
@@ -4765,7 +4781,16 @@ start('host — the guard refuses the wrong door and the nudge stays quiet when 
   );
   check('a skill this plugin owns is refused in the shared root too', typeof denies('write', { file_path: join(flat, 'mine', 'SKILL.md') }) === 'string');
   check('so is a built-in', typeof denies('write', { file_path: join(flat, 'durable-preferences', 'SKILL.md') }) === 'string');
-  check('a trailing separator does not slip past', typeof denies('write', { file_path: `${learned}\\` }) === 'string');
+  // Adoption is NOT the rule: the guard denies the FILE SHAPE. An unadopted
+  // skill the user wrote is still a skill, and editing it through the generic
+  // tools would make the ledger and the backups conditional on bookkeeping the
+  // file never mentions.
+  eq('the user skill was never adopted and has no record', managed.facts('zz-user-probe'), null);
+  check('an existing UNADOPTED skill file is refused', typeof denies('write', { file_path: join(userSkill, 'SKILL.md') }) === 'string');
+  managed.setAdopted('zz-user-probe', true);
+  check('and an adopted one is refused as well', typeof denies('edit', { file_path: join(userSkill, 'SKILL.md') }) === 'string');
+  managed.setAdopted('zz-user-probe', false);
+  check('a trailing separator does not make the file a directory', typeof denies('write', { file_path: `${join(learned, 'x', 'SKILL.md')}/` }) === 'string');
   // Climb out and back in: the raw string starts with the root, so a naive
   // prefix check denies it — and a naive prefix check is also what a `..` can be
   // used to argue PAST. Normalisation has to happen before the comparison, in
@@ -4778,8 +4803,13 @@ start('host — the guard refuses the wrong door and the nudge stays quiet when 
     'a path that genuinely leaves the skill library is not ours to police',
     allows('write', { file_path: join(learned, '..', '..', 'elsewhere', 'SKILL.md') }),
   );
-  // The refusal has to carry the way through, or it is just a wall.
-  check('the refusal names the sanctioned tool', denies('write', { file_path: join(learned, 'x', 'SKILL.md') }).includes('learn_skill_manage'));
+  // The refusal has to carry the way through, or it is just a wall — and it has
+  // to do so in both languages, because the refusal is the only text a stopped
+  // caller gets.
+  const refusal = String(denies('write', { file_path: join(learned, 'x', 'SKILL.md') }));
+  check('the refusal names the sanctioned tool', refusal.includes('learn_skill_manage'), refusal);
+  check('the refusal is bilingual', /[\u4e00-\u9fff]/.test(refusal) && /skill files are written only through/.test(refusal), refusal);
+  check('and it names the file it refused', refusal.includes(join(learned, 'x', 'SKILL.md')), refusal);
 
   // Doors that must stay open.
   check('write elsewhere is untouched', allows('write', { file_path: join(home, 'notes.md') }));
@@ -4790,23 +4820,41 @@ start('host — the guard refuses the wrong door and the nudge stays quiet when 
   check('pwsh is not blanket-blocked', allows('pwsh', { command: 'Get-ChildItem' }));
   check('a write with no path is not guessed at', allows('write', {}));
   check('a non-string path is not guessed at', allows('write', { file_path: 42 }));
+  // The four documented exemptions. They are not niceties: `_inbox.md` is the
+  // mandated drop-box, and references/assets are where a slimmed skill keeps
+  // what it moved out.
+  check('the inbox stays writable', allows('write', { file_path: join(learned, '_inbox.md') }));
+  check('the curator state stays writable', allows('write', { file_path: join(learned, '_curator_state.json') }));
+  check('a references file stays writable', allows('edit', { file_path: join(userSkill, 'references', 'notes.md') }));
+  check('an assets file stays writable', allows('write', { file_path: join(userSkill, 'assets', 'logo.png') }));
+  check('a SKILL.md inside references is reference material, not the skill', allows('write', { file_path: join(userSkill, 'references', 'SKILL.md') }));
+  check('a helper script in the skill dir stays writable', allows('edit', { file_path: join(userSkill, 'scripts', 'run.sh') }));
+  check('a backup copy of a skill file is not the skill file', allows('write', { file_path: join(userSkill, 'SKILL.md.bak.20260101') }));
+  check('the library root itself is a directory, not a skill file', allows('write', { file_path: learned }));
   check(
     'a relative write is resolved against the session workspace before guarding',
     typeof guardSkillWrites(
       {
         name: 'write',
-        arguments: { file_path: join('skills', 'learned', 'x', 'SKILL.md') },
+        arguments: { file_path: join('skills', 'x', 'SKILL.md') },
         agent: { session: { header: { cwd: home } } },
       },
       { skills, managed },
     ) === 'string',
   );
-  // One root: `learned` IS the library, so every `skills/<name>/SKILL.md` is
-  // denied — that is the fork's stated guard scope (create/propose only), and
-  // Task 6 adds the `references/`, `assets/` and `_inbox.md` exemptions on top.
-  // The per-skill shared-root branch is still reachable, but only in the opt-in
-  // two-root mode, which the migration section pins.
-  check("another person's skill file is refused in the one root", typeof denies('write', { file_path: join(flat, 'zz-user-probe', 'SKILL.md') }) === 'string');
+  check(
+    'a relative skill write with no session workspace is not guessed at',
+    allows('write', { file_path: join('skills', 'x', 'SKILL.md') }),
+  );
+  // The exemption list is EXACT, pinned by value: a future edit that adds a
+  // convenient fifth entry has to change this assertion and say why.
+  sameList('exactly two root files are exempt', [...GUARD_EXEMPT_ROOT_FILES], ['_inbox.md', '_curator_state.json']);
+  sameList('exactly two skill subdirectories are exempt', [...GUARD_EXEMPT_SKILL_DIRS], ['references', 'assets']);
+  // One root: `learned` IS the library (Task 4 removed `learned/`), so every
+  // `skills/<name>/SKILL.md` is denied whether or not this plugin wrote it —
+  // that is the fork's guard scope (every skill write goes through
+  // learn_skill_manage).
+  check("another person's skill file is refused in the one root", typeof denies('write', { file_path: join(flat, 'someone-elses', 'SKILL.md') }) === 'string');
 
   // isInside, on its own: the whole guard rests on this being exact.
   eq('a child is inside', isInside(join(learned, 'a', 'b.md'), learned), true);
