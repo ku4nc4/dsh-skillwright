@@ -4129,6 +4129,10 @@ start('remote face — the five panel methods the sidebar calls');
   const { contribution } = face;
 
   // --- the descriptor table is what the registry validates ----------------
+  // Transcribed from `@deepseek-ai/dsh-typert-registry@0.2.3-alpha.3`
+  // (`lib/index.js:584` — `validateInvocation`/`validateCodec`, whose rules are
+  // restated below). On a DSH upgrade, re-read that function before trusting this
+  // section: a new rule here would be a face the registry rejects at boot.
   // `validateInvocation` rules, verbatim: a non-empty `id`; `service` a segment
   // (nonempty, no `#`); `namespace`/`method`/parameter `name`/`wire` matching
   // /^[A-Za-z0-9_$.-]+$/ and never `.`/`..`; one unique `wire` per invocation;
@@ -4206,6 +4210,11 @@ start('remote face — the five panel methods the sidebar calls');
   eq('the contribution is the one the face built', calls[0].package, 'dsh-learn-fork');
   eq('the service is provided under the namespace', provided.has('learnPanel'), true);
   const binding = provided.get('learnPanel').typertRemote;
+  // The gateway dispatches to whatever the service object holds NOW; freezing it
+  // is what stops a later provide/patch from swapping a mutator underneath the
+  // descriptors that still describe the old one.
+  eq('the provided service is frozen', Object.isFrozen(provided.get('learnPanel')), true);
+  eq('and so is its binding', Object.isFrozen(binding), true);
   eq('the binding names the provided instance', binding.service, provided.get('learnPanel'));
   eq('and its Cordis key', binding.serviceKey, 'learnPanel');
   eq('and its wire namespace', binding.namespace, 'learnPanel');
@@ -4250,6 +4259,24 @@ start('remote face — the five panel methods the sidebar calls');
   eq('createdBy is reported as null, not as the owner name', row('fx-face-owned-old').createdBy, null);
   eq('a record that only holds ownership is not adoption', row('fx-face-owned-old').adopted, false);
   eq('an ownership record names this plugin', row('fx-face-owned-old').owner, managed.OWNER);
+  // A record written before the plugin was renamed names the legacy owner. The
+  // row must report what the record says, not the current constant — otherwise
+  // `owner` would be indistinguishable from a hard-coded `managed.OWNER` stamp.
+  {
+    const sidecar = JSON.parse(readFileSync(managed.file, 'utf8'));
+    sidecar.skills['fx-face-legacy'] = { owner: '@dsh/learn', created: '2025-01-01T00:00:00.000Z' };
+    writeFileSync(managed.file, JSON.stringify(sidecar, null, 2), 'utf8');
+    managed.invalidate();
+  }
+  putSkill('fx-face-legacy');
+  const withLegacy = face.service.list();
+  const legacyRow = (withLegacy.skills || []).find((entry) => entry.name === 'fx-face-legacy') || {};
+  eq('a legacy-owner record is listed', legacyRow.name, 'fx-face-legacy');
+  eq('and the row reports the owner the record names', legacyRow.owner, managed.LEGACY_OWNERS[0]);
+  eq('which is still this plugin', legacyRow.managed, true);
+  eq('but never authorship', legacyRow.createdBy, null);
+  eq('so not archivable', legacyRow.archivable, false);
+
   // The case the panel must not render as an error: no record at all.
   eq('a never-recorded skill is listed', row('fx-face-unrecorded').name, 'fx-face-unrecorded');
   eq('with no owner', row('fx-face-unrecorded').owner, null);
@@ -4303,6 +4330,45 @@ start('remote face — the five panel methods the sidebar calls');
   }).service.setAdopted('fx-face-made', true);
   eq('a silent storage refusal is reported', silent.ok, false);
   eq('with the refused reason', silent.reason, 'refused');
+  // Names a plain object cannot hold as its own properties. The panel feeds these
+  // from the UI, and `data.skills[name] = record` would assign the prototype
+  // instead of adding an entry — the write reports success and persists nothing.
+  // Refused before the sidecar sees them, and the sidecar is checked, not just
+  // the return value.
+  for (const unsafe of ['__proto__', 'constructor', 'prototype']) {
+    eq(`the unusable key ${unsafe} is refused`, face.service.setAdopted(unsafe, true).reason, 'bad-name');
+  }
+  {
+    const sidecar = JSON.parse(readFileSync(managed.file, 'utf8'));
+    check(
+      'none of the unusable keys reached managed.json',
+      !Object.hasOwn(sidecar.skills, '__proto__') && !Object.hasOwn(sidecar.skills, 'constructor') && !Object.hasOwn(sidecar.skills, 'prototype'),
+    );
+  }
+  // The three reads between the request and the write run on modules this face
+  // does not own. A throw in any of them must answer, not escape as a carrier
+  // failure — `managed.isProtected`, `skills.exists`, and the post-write
+  // `managed.facts` (whose stamp is presentational: losing it must not turn a
+  // write that happened into an error).
+  // `attempt` turns a throw into a value the assertions can read: an escaping
+  // exception would abort the section instead of failing one check, which is a
+  // worse diagnostic for exactly the defect being pinned.
+  const attempt = (call) => {
+    try {
+      return call();
+    } catch (error) {
+      return { ok: false, reason: 'threw-across-the-wire', message: String(error && error.message ? error.message : error) };
+    }
+  };
+  const protectedBoom = attempt(() => createPanelFace({ managed: { ...managed, isProtected: () => { throw new Error('protected list unreadable'); } }, proposals, skills, curator }).service.setAdopted('fx-face-made', true));
+  eq('a throwing isProtected is a refusal', protectedBoom.ok, false);
+  eq('with the failed reason', protectedBoom.reason, 'failed');
+  const existsBoom = attempt(() => createPanelFace({ managed, proposals, skills: { ...skills, exists: () => { throw new Error('skills root unreadable'); } }, curator }).service.setAdopted('fx-face-made', true));
+  eq('a throwing exists is a refusal', existsBoom.reason, 'failed');
+  const factsBoom = attempt(() => createPanelFace({ managed: { ...managed, facts: () => { throw new Error('sidecar unreadable'); } }, proposals, skills, curator }).service.setAdopted('fx-face-made', true));
+  eq('a throwing facts does not undo a write that happened', factsBoom.ok, true);
+  eq('and the stamp is reported as unknown rather than invented', factsBoom.adoptedAt, null);
+  eq('while the consent the write-back confirmed is still reported', factsBoom.adopted, true);
   const locked = createPanelFace({ managed: { ...managed, setAdopted: () => { throw new Error('lock timeout'); } }, proposals, skills, curator }).service.setAdopted('fx-face-made', true);
   eq('a lock timeout is returned, not thrown across the wire', locked.ok, false);
   eq('with the locked reason', locked.reason, 'locked');
@@ -4326,6 +4392,16 @@ start('remote face — the five panel methods the sidebar calls');
   eq('a pending proposal is pending work', queue.counts.pending, 1);
   eq('the queue payload is JSON-serialisable', JSON.stringify(JSON.parse(JSON.stringify(queue))), JSON.stringify(queue));
   eq('the list row names the pending count', face.service.list().skills.find((entry) => entry.name === 'fx-face-target').pendingProposals, 1);
+  // Consent is re-read on every call, so the panel is told what the apply will
+  // decide — not the consent that existed when the proposal was filed. A constant
+  // `true` here would still pass the assertion above, which is why the target is
+  // withdrawn between the two reads.
+  managed.setAdopted('fx-face-target', false);
+  const afterWithdraw = face.service.listProposals().proposals.find((entry) => entry.id === filed.id) || {};
+  eq('withdrawing consent is visible to the queue immediately', afterWithdraw.targetAdopted, false);
+  eq('and the pending count is unaffected by consent', afterWithdraw.status, 'pending');
+  managed.setAdopted('fx-face-target', true);
+  eq('re-adopting restores what the apply will see', face.service.listProposals().proposals.find((entry) => entry.id === filed.id).targetAdopted, true);
 
   const approved = face.service.approveProposal(filed.id);
   eq('approve applies the patch', approved.ok, true);
@@ -4343,6 +4419,8 @@ start('remote face — the five panel methods the sidebar calls');
   const rejected = face.service.rejectProposal(otherFiled.id, '不需要');
   eq('reject answers ok', rejected.ok, true);
   eq('and the proposal is rejected', proposals.get(otherFiled.id).status, 'rejected');
+  eq('the rejection reason is recorded on the row', proposals.get(otherFiled.id).rejectReason, '不需要');
+  eq('an omitted reason records an empty one', face.service.rejectProposal(otherFiled.id).ok, true);
   const rejectedAgain = face.service.rejectProposal(otherFiled.id, '不需要');
   eq('rejecting twice is a no-op, not an error', rejectedAgain.ok, true);
   eq('and says it was already rejected', rejectedAgain.alreadyRejected, true);
@@ -4352,6 +4430,66 @@ start('remote face — the five panel methods the sidebar calls');
   eq('a rejected proposal is not approved', face.service.approveProposal(otherFiled.id).reason, 'rejected');
   eq('an unknown id is not-found', face.service.approveProposal('nope').reason, 'not-found');
   eq('the tool-callable answer is JSON-serialisable', JSON.stringify(JSON.parse(JSON.stringify(rejected))), JSON.stringify(rejected));
+
+  // --- pending is the store's word, and one state counts --------------------
+  // The section above files ONE pending proposal, so any implementation that
+  // returns 1 passes it. This world has one of every status, with a clock the
+  // test advances, and asserts that only the pending one is work:
+  //   expired  — filed before the retention window and never confirmed
+  //   stale    — the target changed under it
+  //   applied  — a write that happened
+  //   rejected — a decision the owner already made
+  // plus the badge-versus-header agreement: the per-skill counts must sum to the
+  // queue's own `counts().pending`, or the panel's two numbers disagree.
+  {
+    const clockHome = makeHome('face-clock');
+    let now = Date.parse('2026-01-01T00:00:00.000Z');
+    const world = makeWorld(clockHome, { proposalClock: () => now, review: { queueExpiryDays: 7 } });
+    const putHere = (name) => {
+      const dir = join(clockHome, 'skills', name);
+      mkdirSync(dir, { recursive: true });
+      writeFileSync(join(dir, 'SKILL.md'), fixtureText.replace(/^name: fx-library-original$/m, `name: ${name}`), 'utf8');
+      world.managed.setAdopted(name, true);
+      return join(dir, 'SKILL.md');
+    };
+    const fileFor = (name, rule) => {
+      const file = putHere(name);
+      const before = readFileSync(file, 'utf8');
+      const filed = world.proposals.add({ name, diff: makeUnifiedDiff(before, `${before}${before.endsWith('\n') ? '' : '\n'}\n- ${rule}\n`), baseHash: hashFile(file), rationale: 'clock fixture' });
+      return { file, before, filed };
+    };
+    const clockFace = createPanelFace({ managed: world.managed, proposals: world.proposals, skills: world.skills, curator: world.curator });
+
+    const expired = fileFor('fx-clock-expired', '这条会过期');
+    eq('the expired fixture was filed', expired.filed.ok, true);
+    now += 8 * 86_400_000;                       // past the 7-day window
+    const pending = fileFor('fx-clock-pending', '这条还算数');
+    const stale = fileFor('fx-clock-stale', '这条被改坏了');
+    world.proposals.markStale(stale.filed.id, { hash: 'f'.repeat(64) });
+    const applied = fileFor('fx-clock-applied', '这条已经落地');
+    eq('the applied fixture went through the face', clockFace.service.approveProposal(applied.filed.id).ok, true);
+    const rejected = fileFor('fx-clock-rejected', '这条被拒了');
+    eq('the rejected fixture went through the face', clockFace.service.rejectProposal(rejected.filed.id, '不要').ok, true);
+
+    const clockList = clockFace.service.list();
+    const clockRow = (name) => (clockList.skills || []).find((entry) => entry.name === name) || 0;
+    eq('a pending proposal is the one piece of work', clockRow('fx-clock-pending').pendingProposals, 1);
+    eq('an expired proposal is not pending work', clockRow('fx-clock-expired').pendingProposals, 0);
+    eq('a stale proposal is not pending work', clockRow('fx-clock-stale').pendingProposals, 0);
+    eq('an applied proposal is not pending work', clockRow('fx-clock-applied').pendingProposals, 0);
+    eq('a rejected proposal is not pending work', clockRow('fx-clock-rejected').pendingProposals, 0);
+    eq('and only one skill has work waiting', clockList.counts.withProposals, 1);
+
+    const clockQueue = clockFace.service.listProposals();
+    sameList(
+      'the queue header counts one of each status',
+      [clockQueue.counts.pending, clockQueue.counts.expired, clockQueue.counts.stale, clockQueue.counts.applied, clockQueue.counts.rejected],
+      [1, 1, 1, 1, 1],
+    );
+    eq('the per-skill badges sum to the queue header', clockList.skills.reduce((total, entry) => total + entry.pendingProposals, 0), clockQueue.counts.pending);
+    eq('an expired row says so, so the panel can disable Approve', clockQueue.proposals.find((entry) => entry.id === expired.filed.id)?.expired, true);
+    eq('and a pending one does not', clockQueue.proposals.find((entry) => entry.id === pending.filed.id)?.expired, false);
+  }
 
   // --- a failing dependency must not escape ------------------------------
   const broken = createPanelFace({
