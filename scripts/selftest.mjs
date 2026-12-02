@@ -31,6 +31,7 @@ import { Capture } from '../lib/capture.js';
 import { CONFIG_SHAPE, normalizeConfig } from '../lib/config.js';
 import { createCurator } from '../lib/curator.js';
 import { makeExtractor } from '../lib/extract.js';
+import { PANEL_INVOCATIONS, PANEL_PACKAGE, PANEL_SERVICE, createPanelFace, registerPanelFace } from '../lib/face.js';
 import { createGraph } from '../lib/graph.js';
 import { DISCIPLINE_SECTION, GUARD_EXEMPT_SKILL_DIRS, GUARD_ROOT_WORKFLOW_FILES, RULE_EXCERPT_MAX_CHARS, createHostHooks, guardSkillWrites, isInside, normalizePath, queueNudge, ruleExcerpt } from '../lib/host.js';
 import { migrateOwnSkills, optionalSkillsService, pickSurvivor, probeLearnedRoot } from '../lib/index.js';
@@ -4097,6 +4098,271 @@ start('curator scope — only skills this loop created are ever archived');
     libraryNames.filter((name) => name.includes('plain')).every((name) => lib.skills.exists(name)),
   );
   eq('and nothing in the library is still an archive candidate', lib.curator.snapshot().skills.some((entry) => entry.action === 'archive'), false);
+}
+
+// ============================================================ 8b. remote face
+
+// The sidebar panel cannot read the host's memory: it reaches it through a
+// Typert Remote face, which the gateway dispatches by descriptor. That makes the
+// descriptor table a WIRE CONTRACT, not bookkeeping: an endpoint the registry
+// rejects is a panel that never mounts, and the rejection happens in the host's
+// log, not here. So the rules `dsh-typert-registry`'s `validateInvocation`
+// enforces are asserted directly (its own error strings are quoted below), and
+// the registration path is exercised against a stand-in registry that records
+// what it was handed — the real registry cannot be imported without a dependency
+// this plugin does not have.
+start('remote face — the five panel methods the sidebar calls');
+{
+  const home = makeHome('face');
+  const { skills, managed, proposals, curator } = makeWorld(home);
+  const fixturePath = fileURLToPath(new URL('../test-fixtures/library/fx-library-original/SKILL.md', import.meta.url));
+  const fixtureText = readFileSync(fixturePath, 'utf8');
+  const putSkill = (name) => {
+    const dir = join(home, 'skills', name);
+    mkdirSync(dir, { recursive: true });
+    const text = fixtureText.replace(/^name: fx-library-original$/m, `name: ${name}`);
+    writeFileSync(join(dir, 'SKILL.md'), text, 'utf8');
+    return { dir, file: join(dir, 'SKILL.md'), text };
+  };
+
+  const face = createPanelFace({ managed, proposals, skills, curator });
+  const { contribution } = face;
+
+  // --- the descriptor table is what the registry validates ----------------
+  // `validateInvocation` rules, verbatim: a non-empty `id`; `service` a segment
+  // (nonempty, no `#`); `namespace`/`method`/parameter `name`/`wire` matching
+  // /^[A-Za-z0-9_$.-]+$/ and never `.`/`..`; one unique `wire` per invocation;
+  // a codec per parameter and for the result; and `src-json` is a codec that
+  // needs no `typeSymbol`.
+  const WIRE = /^[A-Za-z0-9_$.-]+$/;
+  const segment = (value) => typeof value === 'string' && value.length > 0 && !value.includes('#');
+  const wireName = (value) => typeof value === 'string' && value !== '.' && value !== '..' && WIRE.test(value);
+  eq('the face names the contributing package', PANEL_PACKAGE, 'dsh-learn-fork');
+  eq('under the namespace the plan names', PANEL_SERVICE, 'learnPanel');
+  eq('the exported descriptor table is the one it contributes', PANEL_INVOCATIONS, contribution.invocations);
+  eq('the face contributes one package face', contribution.package, 'dsh-learn-fork');
+  eq('as a host face', contribution.face, 'host');
+  sameList('with no generated schemas, because every codec is src-json', contribution.schemas, []);
+  sameList('and no reflected services to declare', contribution.model.services, []);
+  eq('five endpoints, exactly as the plan names them', contribution.invocations.length, 5);
+  sameList(
+    'the endpoints are the panel surface',
+    contribution.invocations.map((item) => `${item.namespace}/${item.method}`),
+    ['learnPanel/list', 'learnPanel/setAdopted', 'learnPanel/listProposals', 'learnPanel/approveProposal', 'learnPanel/rejectProposal'],
+  );
+  check('every invocation id is non-empty', contribution.invocations.every((item) => typeof item.id === 'string' && item.id.length > 0));
+  eq(
+    'the ids are unique',
+    new Set(contribution.invocations.map((item) => item.id)).size,
+    contribution.invocations.length,
+  );
+  eq(
+    'and the id names its own endpoint',
+    contribution.invocations.every((item) => item.id === `dsh-learn-fork#${item.namespace}/${item.method}`),
+    true,
+  );
+  check('every service key is a valid segment', contribution.invocations.every((item) => segment(item.service) && item.service === 'learnPanel'));
+  check('every namespace is a valid wire name', contribution.invocations.every((item) => wireName(item.namespace)));
+  check('every method is a valid wire name', contribution.invocations.every((item) => wireName(item.method)));
+  check(
+    'every parameter declares a unique valid wire field',
+    contribution.invocations.every((item) => {
+      const wires = item.parameters.map((parameter) => parameter.wire);
+      return item.parameters.every((parameter) => wireName(parameter.name) && wireName(parameter.wire) && parameter.source === 'json')
+        && new Set(wires).size === wires.length;
+    }),
+  );
+  check(
+    'every codec is src-json, so no generated type symbol is needed',
+    contribution.invocations.every((item) => item.result?.mode === 'src-json' && item.parameters.every((parameter) => parameter.codec?.mode === 'src-json')),
+  );
+  check('every receiver is direct', contribution.invocations.every((item) => item.invocation.kind === 'direct'));
+  eq('the descriptor table is frozen', Object.isFrozen(contribution.invocations), true);
+  eq('and so is every descriptor', contribution.invocations.every((item) => Object.isFrozen(item)), true);
+
+  // --- registration: one contribution, one provided service --------------
+  // The gateway resolves `descriptor.service` on the ACTIVE Context and requires
+  // a `typertRemote` binding on it (`validateBinding`), so the face cannot be a
+  // bag of functions: it is provided as the `learnPanel` service, and the
+  // binding must name that same instance, its key, and its namespace.
+  const calls = [];
+  const fakeTypert = { register: (value) => { calls.push(value); return () => { calls.push('disposed'); }; } };
+  /** A stand-in Context: it records what was registered and what was provided. */
+  const fakeHost = ({ typert = fakeTypert, provide = (name, value) => provided.set(name, value) } = {}) => {
+    const provided = new Map();
+    const ctx = {
+      logger: { info() {}, warn() {}, error() {} },
+      get: (name) => (name === 'typert' ? typert : undefined),
+      provide,
+      inject: (names, run) => run({ ...ctx, typert }),
+    };
+    return { ctx, provided };
+  };
+  const provided = new Map();
+  const { ctx: fakeCtx } = fakeHost();
+  const mounted = registerPanelFace(fakeCtx, { face });
+  eq('registration succeeds when the registry is there', mounted.ok, true);
+  eq('it registers exactly one contribution', calls.length, 1);
+  eq('the contribution is the one the face built', calls[0].package, 'dsh-learn-fork');
+  eq('the service is provided under the namespace', provided.has('learnPanel'), true);
+  const binding = provided.get('learnPanel').typertRemote;
+  eq('the binding names the provided instance', binding.service, provided.get('learnPanel'));
+  eq('and its Cordis key', binding.serviceKey, 'learnPanel');
+  eq('and its wire namespace', binding.namespace, 'learnPanel');
+  const duplicateHost = fakeHost({ typert: { register: () => { throw new Error('typert: Remote package "dsh-learn-fork" is already registered'); } } });
+  const again = registerPanelFace(duplicateHost.ctx, { face });
+  eq('a second registration is reported, not thrown', again.ok, false);
+  eq('with the plugin reason, not a crash', again.reason, 'already-registered');
+  eq('and it provides nothing on the way out', duplicateHost.provided.size, 0);
+  const refusedHost = fakeHost({ typert: { register: () => { throw new Error('typert: invalid invocation method "x"'); } } });
+  eq('any other registry refusal is reported as such', registerPanelFace(refusedHost.ctx, { face }).reason, 'registry-refused');
+  const bareHost = { logger: { info() {}, warn() {}, error() {} }, get: () => undefined };
+  eq('a host without a registry skips the face instead of failing', registerPanelFace(bareHost, { face }).ok, false);
+  eq('and says why', registerPanelFace(bareHost, { face }).reason, 'no-typert');
+  eq('a Context that cannot inject waits for the service instead', registerPanelFace({ get: () => undefined, inject: () => {} }, { face }).reason, 'deferred');
+  const noProvide = { logger: { info() {}, warn() {}, error() {} }, get: () => fakeTypert, provide: undefined };
+  eq('a Context that cannot provide a service is refused, having registered nothing new', (() => { const before = calls.length; const verdict = registerPanelFace(noProvide, { face }); return verdict.reason === 'no-provide' && calls.length === before; })(), true);
+
+  // --- list: one row per skill, with the three axes kept apart ------------
+  // `managed` (ownership), `adopted` (consent to be proposed to) and `archivable`
+  // (authorship, from `curator.eligible`) are three separate facts. A skill can be
+  // adopted AND unmanaged AND ineligible at once — a user original — and the panel
+  // must be able to say so.
+  putSkill('fx-face-original');
+  putSkill('fx-face-made');
+  putSkill('fx-face-owned-old');
+  putSkill('fx-face-unrecorded');
+  managed.claim('fx-face-made', { kind: 'learned', createdBy: 'learn' });
+  managed.setAdopted('fx-face-made', true);
+  managed.claim('fx-face-owned-old', { kind: 'class', source: 'prefork' });
+  managed.setAdopted('fx-face-original', true);
+
+  const listed = face.service.list();
+  const row = (name) => (listed.skills || []).find((entry) => entry.name === name) || {};
+  eq('list answers ok', listed.ok, true);
+  eq('it lists every skill on disk', listed.skills.length, 4);
+  eq('an adopted original is adopted', row('fx-face-original').adopted, true);
+  eq('but not managed by this plugin', row('fx-face-original').managed, false);
+  eq('and never archivable, because authorship decides', row('fx-face-original').archivable, false);
+  eq('a loop-created skill is archivable', row('fx-face-made').archivable, true);
+  eq('an owned-but-not-authored skill is not', row('fx-face-owned-old').archivable, false);
+  eq('ownership still reports true for it', row('fx-face-owned-old').managed, true);
+  eq('createdBy is reported as null, not as the owner name', row('fx-face-owned-old').createdBy, null);
+  eq('a record that only holds ownership is not adoption', row('fx-face-owned-old').adopted, false);
+  eq('an ownership record names this plugin', row('fx-face-owned-old').owner, managed.OWNER);
+  // The case the panel must not render as an error: no record at all.
+  eq('a never-recorded skill is listed', row('fx-face-unrecorded').name, 'fx-face-unrecorded');
+  eq('with no owner', row('fx-face-unrecorded').owner, null);
+  eq('unadopted', row('fx-face-unrecorded').adopted, false);
+  eq('not managed by this plugin', row('fx-face-unrecorded').managed, false);
+  eq('no creator', row('fx-face-unrecorded').createdBy, null);
+  eq('and not archivable', row('fx-face-unrecorded').archivable, false);
+  eq('archivable is curator.eligible, and nothing else', listed.skills.every((entry) => entry.archivable === curator.eligible(entry.name)), true);
+  check('every row names its last write', listed.skills.every((entry) => typeof entry.lastWrite === 'string'));
+  eq('counts agree with the rows', listed.counts.total, 4);
+  eq('adopted count', listed.counts.adopted, 2);
+  eq('archivable count', listed.counts.archivable, 1);
+  eq('the payload is JSON-serialisable', JSON.stringify(JSON.parse(JSON.stringify(listed))), JSON.stringify(listed));
+
+  // --- setAdopted: idempotent, and a double click is not an error --------
+  const adoptedNow = face.service.setAdopted('fx-face-original', true);
+  eq('toggling an already-adopted skill succeeds', adoptedNow.ok, true);
+  eq('and reports the resulting state', adoptedNow.adopted, true);
+  eq('a second identical call reports the same state', face.service.setAdopted('fx-face-original', true).adopted, true);
+  eq('the sidecar still says adopted', managed.isAdopted('fx-face-original'), true);
+  const withdrawn = face.service.setAdopted('fx-face-original', false);
+  eq('withdrawing succeeds', withdrawn.ok, true);
+  eq('and it is gone from the adopt list', managed.isAdopted('fx-face-original'), false);
+  eq('the withdrawal is idempotent too', face.service.setAdopted('fx-face-original', false).ok, true);
+  const unrecorded = face.service.setAdopted('fx-face-unrecorded', true);
+  eq('adopting a skill with no record succeeds', unrecorded.ok, true);
+  eq('and the record it writes keeps owner null', managed.facts('fx-face-unrecorded').owner, null);
+  eq('so ownership is not implied by adoption', face.service.list().skills.find((entry) => entry.name === 'fx-face-unrecorded').managed, false);
+  eq('and it never becomes archivable by adoption', face.service.list().skills.find((entry) => entry.name === 'fx-face-unrecorded').archivable, false);
+  eq('adopting a skill the plugin already owns says so honestly', face.service.setAdopted('fx-face-owned-old', true).ok, true);
+  eq('and does not lend it authorship', face.service.list().skills.find((entry) => entry.name === 'fx-face-owned-old').createdBy, null);
+  const builtinName = managed.BUILTIN_PROTECTED[0];
+  const refusedProtected = face.service.setAdopted(builtinName, true);
+  eq('the plugin\u2019s own skill cannot be adopted', refusedProtected.ok, false);
+  eq('and the refusal says so', refusedProtected.reason, 'protected');
+  eq('an empty name is refused', face.service.setAdopted('', true).reason, 'bad-name');
+  eq('a name that does not exist is refused instead of inventing a record', face.service.setAdopted('fx-face-absent', true).reason, 'missing');
+  eq('and no record was invented for it', managed.facts('fx-face-absent'), null);
+  // A storage layer that answers "no" without throwing: the read-back is the
+  // only thing that can tell this apart from a successful withdrawal.
+  const silent = createPanelFace({
+    managed: { ...managed, setAdopted: () => false, isAdopted: () => false },
+    proposals,
+    skills,
+    curator,
+  }).service.setAdopted('fx-face-made', true);
+  eq('a silent storage refusal is reported', silent.ok, false);
+  eq('with the refused reason', silent.reason, 'refused');
+  const locked = createPanelFace({ managed: { ...managed, setAdopted: () => { throw new Error('lock timeout'); } }, proposals, skills, curator }).service.setAdopted('fx-face-made', true);
+  eq('a lock timeout is returned, not thrown across the wire', locked.ok, false);
+  eq('with the locked reason', locked.reason, 'locked');
+  check('and the message says the lock was the problem', /锁|lock/i.test(String(locked.message)), locked.message);
+  eq('the handler answer is JSON-serialisable', JSON.stringify(JSON.parse(JSON.stringify(locked))), JSON.stringify(locked));
+
+  // --- listProposals / approve / reject ----------------------------------
+  const target = putSkill('fx-face-target');
+  managed.setAdopted('fx-face-target', true);
+  const before = readFileSync(target.file, 'utf8');
+  const after = `${before}${before.endsWith('\n') ? '' : '\n'}\n- 先看 lint 再提交\n`;
+  const filed = proposals.add({ name: 'fx-face-target', diff: makeUnifiedDiff(before, after), baseHash: hashFile(target.file), rationale: '加一条规则' });
+  eq('a proposal for an adopted skill is filed', filed.ok, true);
+
+  const queue = face.service.listProposals();
+  eq('listProposals answers ok', queue.ok, true);
+  eq('and carries the pending proposal', queue.proposals.some((entry) => entry.id === filed.id), true);
+  const queueRow = queue.proposals.find((entry) => entry.id === filed.id) || {};
+  eq('with its unified diff for the detail view', typeof queueRow.diff === 'string' && queueRow.diff.includes('@@'), true);
+  eq('and the target\u2019s consent at read time', queueRow.targetAdopted, true);
+  eq('a pending proposal is pending work', queue.counts.pending, 1);
+  eq('the queue payload is JSON-serialisable', JSON.stringify(JSON.parse(JSON.stringify(queue))), JSON.stringify(queue));
+  eq('the list row names the pending count', face.service.list().skills.find((entry) => entry.name === 'fx-face-target').pendingProposals, 1);
+
+  const approved = face.service.approveProposal(filed.id);
+  eq('approve applies the patch', approved.ok, true);
+  eq('and the file really changed, only by the patched line', readFileSync(target.file, 'utf8'), after);
+  eq('the answer names the applied path', approved.path, target.file);
+  const approvedAgain = face.service.approveProposal(filed.id);
+  eq('a double click is answered, not retried', approvedAgain.ok, false);
+  eq('with the store\u2019s own verdict', approvedAgain.reason, 'already-applied');
+  eq('and the file is unchanged by the second call', readFileSync(target.file, 'utf8'), after);
+
+  const other = putSkill('fx-face-reject');
+  managed.setAdopted('fx-face-reject', true);
+  const otherBefore = readFileSync(other.file, 'utf8');
+  const otherFiled = proposals.add({ name: 'fx-face-reject', diff: makeUnifiedDiff(otherBefore, `${otherBefore}\n- 不要这条\n`), baseHash: hashFile(other.file), rationale: 'r' });
+  const rejected = face.service.rejectProposal(otherFiled.id, '不需要');
+  eq('reject answers ok', rejected.ok, true);
+  eq('and the proposal is rejected', proposals.get(otherFiled.id).status, 'rejected');
+  const rejectedAgain = face.service.rejectProposal(otherFiled.id, '不需要');
+  eq('rejecting twice is a no-op, not an error', rejectedAgain.ok, true);
+  eq('and says it was already rejected', rejectedAgain.alreadyRejected, true);
+  const rejectApplied = face.service.rejectProposal(filed.id);
+  eq('an applied proposal cannot be rejected', rejectApplied.ok, false);
+  eq('with the honest reason', rejectApplied.reason, 'already-applied');
+  eq('a rejected proposal is not approved', face.service.approveProposal(otherFiled.id).reason, 'rejected');
+  eq('an unknown id is not-found', face.service.approveProposal('nope').reason, 'not-found');
+  eq('the tool-callable answer is JSON-serialisable', JSON.stringify(JSON.parse(JSON.stringify(rejected))), JSON.stringify(rejected));
+
+  // --- a failing dependency must not escape ------------------------------
+  const broken = createPanelFace({
+    managed,
+    proposals: { list: () => { throw new Error('store unreadable'); } },
+    skills,
+    curator,
+  });
+  const failed = broken.service.listProposals();
+  eq('a dependency that throws is a refusal, not an exception', failed.ok, false);
+  eq('with the failed reason', failed.reason, 'failed');
+  check('and the message names the failure', /store unreadable/.test(String(failed.message)), failed.message);
+  const listBroken = createPanelFace({ managed, proposals, skills: { list: () => { throw new Error('skills root vanished'); } }, curator }).service.list();
+  eq('the list endpoint refuses the same way', listBroken.reason, 'failed');
+  const rejectBroken = createPanelFace({ managed, proposals: { reject: () => { throw new Error('queue unreadable'); } }, skills, curator }).service.rejectProposal('x');
+  eq('and so does reject', rejectBroken.reason, 'failed');
 }
 
 // ============================================================ 9. tools
