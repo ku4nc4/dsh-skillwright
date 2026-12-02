@@ -10,10 +10,10 @@
 |---|---|
 | 额外模型调用 | **0** —— 只有确定性的正则与门槛，没有后台 agent |
 | 落盘时机 | 模型显式决定（`learn_skill_manage create` / `learn action=note`） |
-| 产出形态 | 普通 DSH 技能（`<DSH_HOME>/skills/learned/<name>/SKILL.md`），不是第二套注册表 |
+| 产出形态 | 普通 DSH 技能（`<DSH_HOME>/skills/<name>/SKILL.md`，深度 1），不是第二套注册表 |
 | 破坏性操作 | 先鉴权（`managed.json`）、后留痕（`ledger.jsonl`）、归档从不删除 |
 | 看得见的反馈 | 每个回合结束后，在回复下方留一行彩色回执，写清这个回合学到了什么 |
-| 自测 | `npm test` —— 宿主半边 25 节 926 条断言，浏览器半边 454 条，零依赖 |
+| 自测 | `npm test` —— 宿主半边 26 节 992 条断言，浏览器半边 454 条，零依赖 |
 
 ---
 
@@ -76,6 +76,15 @@ v0.1.0 的 `REMEMBER_RE` 里挂着裸的 `\bremember\b|\balways\b|\bnever\b`。�
 
 ## 专属技能目录
 
+> **Fork 变更（2026-12-02，Task 4）：默认不再有专属技能目录。**
+> 创建路径直接写 `<DSH_HOME>/skills/<name>/SKILL.md`——深度 1，宿主自带的 filesystem
+> provider 本来就扫这一层，所以不需要单独一个根、不需要本插件自注册 provider、也不需要可见性探针。
+> 默认配置下 `skillsRoot` 与 `legacySkillsRoot` 指向同一个目录（`lib/skills.js` 把同路径的
+> `flatRoot` 收成 `null`，否则迁移会把一个文件当成自己的重复副本删掉）。只有显式把 `skillsRoot`
+> 配到**另一个**目录时，下面这套「专属根 + provider + 探针 + 迁移」才会启用——机制保留、测试保留，
+> 因为它是上游的设计，也是一份可以被证明的经验。默认安装里 `learn action=organize` 只回一句
+> 「只有一个技能根，没有旧副本需要搬」。
+
 用户要求「学到的技能收进自己的文件夹」。实现方式是**单独一个技能根**，不是共享根下的子目录。
 
 ### 为什么子目录做不到
@@ -121,13 +130,16 @@ function isPotentialSkillPath(root, path) {
 
 根不存在时 `list()` 返回 `{ candidates: [], complete: true }`——空贡献，不是错误。
 
-真实技能根就是：
+fork 的默认技能根就是宿主自己的那个：
 
 ```
-<DSH_HOME>/skills/learned/
+<DSH_HOME>/skills/
+└── <name>/SKILL.md          # 深度 1，宿主的 filesystem provider 直接扫描
 ```
 
-`lib/config.js` 的 `skillsRoot` 是 `<DSH_HOME>/skills`，`lib/skills.js` 只加**一层** `LEARNED_SUBDIR`，并且这一步是幂等的（根已经以 `learned` 结尾就不再追加）。`organize` 提供出去的、以及 `doctor` 检查的，都是 `skills.learnedDir` 这一个值。
+`lib/config.js` 的 `skillsRoot` 默认是 `<DSH_HOME>/skills`，`lib/skills.js` **不再追加任何子目录**：`skills.learnedDir` 就是宿主技能根本身（名字沿用以保持接口稳定）。创建走 `skills.create()`，落点 `<根>/<名字>/SKILL.md`，写完立刻用 `skillctl lint --dir` 判定；非 0 退出就把整目录删掉、返回 lint 的第一行原因（fail closed，没有 linter 也不落地）。`ruleBudgetChars` **不适用于 create**：那是给伞技能增补用的字符上限，243 个真实技能里有 116 个超过 9000 字符，拿它拦新建等于用「追加」的规则拦「新建」。
+
+只有把 `skillsRoot` 显式配成另一个目录时，`lib/provider.js` 才会注册（`rank` 330），探针与迁移才会运行；默认安装不注册——在宿主自己的技能根上再注册一个提供者，会让 243 个技能全部以本插件的名义出现第二次，改变整个目录的判定。
 
 ### 安全线：没被证明能看见，就不搬
 
@@ -274,7 +286,7 @@ v0.2.3 之后有人把 16 个模块重读了一遍、自己跑了自测、在临
 - `ctx.tools.guard()` —— 关掉后门。技能库里的文件不再能被 `write` / `edit` 直接改：专属根整个是插件的，共享根**按技能名**判（共享根里还有别人的技能，一个拒绝 `<dshHome>/skills` 下一切路径的守卫，是在禁止别人改自己的文件）。路径比较是**词法归一化**的，所以 `…/learned/x/../../learned/x/SKILL.md` 这种爬出去再爬回来的写法照样拦得住。守卫在**探测之后**才挂——它要拿 `learnedDir` 做比较，而插件在那之前还不知道哪个根算数。
 - 队列提醒为什么不用 `agent.inject()`：`inject` 把消息放进收件箱但**不唤醒**智能体，所以它无法让模型在触发它的那个回合里动手；而它可以在队列被读取的那一刻再次触发——一个等着发生的循环。提示词段落每次都在同一个位置说同一件事，不会循环。
 
-自检现在 **25 节 926 条断言**（浏览器半边 454 条）：新增 `host` 一节（守卫该拦的拦、不该拦的放行、`isInside` 的六条边界、队列为空时不产生一个字的提醒、钩子一个都挂不上时报出原因），`ledger` 一节（真实 hits 序列 `1,2,3,4,5`、轮转、有界读、`propose` 行确实变小），以及医生新增的 `host-hooks` 检查——**只有 `tools.guard` 挂了才算故障**：两段提示词是建议，而守卫是「技能只能经 `learn_skill_manage` 修改」这句话的凭据；没有它，那句话只是提示词里的说法。
+自检现在 **26 节 992 条断言**（浏览器半边 454 条）：新增 `host` 一节（守卫该拦的拦、不该拦的放行、`isInside` 的六条边界、队列为空时不产生一个字的提醒、钩子一个都挂不上时报出原因），`ledger` 一节（真实 hits 序列 `1,2,3,4,5`、轮转、有界读、`propose` 行确实变小），以及医生新增的 `host-hooks` 检查——**只有 `tools.guard` 挂了才算故障**：两段提示词是建议，而守卫是「技能只能经 `learn_skill_manage` 修改」这句话的凭据；没有它，那句话只是提示词里的说法。
 
 ### v0.3.2：变异测试没抓住的那几个守卫
 
@@ -606,7 +618,7 @@ Hermes 的机制是：每轮结束后由**一个独立的后台审查 agent** �
 
 **四、上限不叫「软上限」。** 四处文案（`lib/review.js` 两处、`lib/tools.js` 一处、README 配置表）把它写成「软上限」，而闸门 `if (overBudget && source !== 'user-request')` 是**直接拒绝**。一个自称软的限额就是没人会去合并的限额。四处全部改口，并加了一条断言：**任何 `lib/*.js` 都不许再出现「软上限」**。
 
-**自检：25 节 926 条断言**（浏览器半边 454 条），全绿。
+**自检：26 节 992 条断言**（浏览器半边 454 条），全绿。
 
 ---
 
@@ -632,7 +644,7 @@ Hermes 的机制是：每轮结束后由**一个独立的后台审查 agent** �
 
 **八、回执看不见自动路径——这条故意没做。** 事实核对过：`learn` 的自动路径（审查 → 候选 → `source: 'user'` + `remember-request` 时直接落盘）**不产生任何工具调用**，而回执只折叠 `learn*` 的工具调用，所以它写下的规则在界面上是零行。宿主侧的 API 也核实过（`wire` 不是服务，而是 `ProjectionDefinition` 上的可选字段；`ctx.sessionProjections.register()` 是标准扩展点，树内约 20 个插件在用它；`ctx.on('session/event')` + `wire.view` 会把值推给浏览器半边，浏览器侧经 `projections.faceOf(key)` 读）。没有做，是因为**浏览器半边的消费者没法在没有重启的情况下验证**，而这个插件自己的纪律第一条就是「加一个键，必须同时加它的读者」——先发一个没有读者的生产者，正是它一路在抓的那个缺陷。所以这一版只**说实话**：回执反映的是模型**主动**调用的 `learn*`，自动路径写下的规则**不会**出现在回执里；想知道这个会话到底学没学到东西，看 `learn action=status` 的「本会话」行，或者 `learn action=doctor` 的 `host-hooks`。
 
-**自检：25 节 926 条断言**（浏览器半边 454 条），全绿。
+**自检：26 节 992 条断言**（浏览器半边 454 条），全绿。
 
 ---
 
@@ -653,7 +665,7 @@ Hermes 的机制是：每轮结束后由**一个独立的后台审查 agent** �
 
 现场验证（真实技能库、真实代码）：`1107/1200` 字符，四把伞全部出现，而且刚写进去的那条 PowerShell 规则就在 `tool-recovery` 的最上面——**写进去，下一次就读得到**，这个回路第一次在数据里闭上。
 
-**自检：25 节 926 条断言**（浏览器半边 454 条），全绿。
+**自检：26 节 992 条断言**（浏览器半边 454 条），全绿。
 
 ---
 
@@ -669,7 +681,7 @@ Hermes 的机制是：每轮结束后由**一个独立的后台审查 agent** �
 - **规则写入的一致性与预算一起进锁。** 去重、预算判断、构造正文、整文件替换现在处在同一把锁里，并按“加入这一条后的正文长度”判断上限；两个会话不能再同时从旧快照得出“可写”并制造双胞胎或越线。
 - **热重载不再留下幽灵钩子。** 技能根探测是异步的；插件如果在探测返回前已被卸载，旧实例以前仍会在 `.finally()` 里重新注册 context 与 guard。现在清理先标记 `disposed`，迟到的探测只结束自己，不碰替换实例。
 
-**自检：25 节 926 条断言**（浏览器半边 454 条），全绿。
+**自检：26 节 992 条断言**（浏览器半边 454 条），全绿。
 
 ---
 
@@ -677,17 +689,15 @@ Hermes 的机制是：每轮结束后由**一个独立的后台审查 agent** �
 
 ```
 <DSH_HOME>/
-├── skills/
-│   ├── learned/                     # 专属技能根（由 lib/provider.js 自己提供）
-│   │   ├── self-learning-loop/SKILL.md     # 插件自己的常驻技能，激活时写入
-│   │   ├── durable-preferences/SKILL.md    # 伞：用户长期偏好
-│   │   ├── tool-recovery/SKILL.md          # 伞：工具/命令失败后的排查与恢复
-│   │   ├── environment-facts/SKILL.md      # 伞：环境与项目约定
-│   │   └── agent-engineering/SKILL.md       # 伞：代理、提示词与 harness 工程做法
-│   ├── <本插件还没搬过来的技能>       # 探测通过前的新技能、用户自己写的技能
-│   └── <其它技能根，不归本插件管>
+├── skills/                          # 宿主技能根 = 本插件的写入根（深度 1）
+│   ├── self-learning-loop/SKILL.md     # 插件自己的常驻技能，激活时写入
+│   ├── durable-preferences/SKILL.md    # 伞：用户长期偏好
+│   ├── tool-recovery/SKILL.md          # 伞：工具/命令失败后的排查与恢复
+│   ├── environment-facts/SKILL.md      # 伞：环境与项目约定
+│   ├── agent-engineering/SKILL.md       # 伞：代理、提示词与 harness 工程做法
+│   └── <name>/SKILL.md                 # 新建技能与宿主原有技能，一律这一层
 ├── learn/data/                      # config.dataDir
-│   ├── state.json                   # 计数器、curator_last_run_at、curator_pinned、暂停位、learned_root_live
+│   ├── state.json                   # 计数器、curator_last_run_at、curator_pinned、暂停位
 │   ├── ledger.jsonl                 # 账本：每一次写、拒、归档、加载
 │   ├── pending.json                 # 候选队列 {version, updatedAt, items}
 │   ├── lessons.jsonl                # 落盘过的教训（create / reinforce）
@@ -700,7 +710,7 @@ Hermes 的机制是：每轮结束后由**一个独立的后台审查 agent** �
 └── .dsh-memory/data/mdcg/contextual # 灵枢 memory 节点来源（没有就跳过，不报错）
 ```
 
-只有三个伞技能是长期存在的写入目标；`kind` 路由不到伞的教训**不会**新建技能，只留在账本里。
+四把伞是规则增补的长期落点；新建技能走 `skills.create()`（深度 1，过 `skillctl lint` 才落地，并同时记下归属与采纳）。把审查路径接到这条创建/提议流程上是后续任务。
 
 ---
 
@@ -853,8 +863,8 @@ learn action=doctor      # root / skills / host-root / legacy / budget / sidecar
 | 键 | 默认 | 含义 |
 |---|---|---|
 | `enabled` | `true` | 关掉后 `apply` 直接返回，一个工具都不注册 |
-| `skillsRoot` | `<DSH_HOME>/skills` | 技能根的**父**目录；真实的根是它下面的 `learned/`（`skills.learnedDir`） |
-| `legacySkillsRoot` | `<DSH_HOME>/skills` | 共享根：专用根被宿主确认可见之前的落点，也是 `organize` 的迁移源 |
+| `skillsRoot` | `<DSH_HOME>/skills` | 技能根**本身**：创建写 `<根>/<名字>/SKILL.md`（深度 1）。配成另一个目录才启用专属根 + provider + 探针 |
+| `legacySkillsRoot` | `<DSH_HOME>/skills` | 上游的共享根；与 `skillsRoot` 相同（默认）时没有第二个根，`organize` 无可搬迁 |
 | `dataDir` | `<DSH_HOME>/learn/data` | 状态、账本、候选、归档 |
 | `capture.maxSessions` | `8` | 内存里同时保留几个会话的窗口（LRU） |
 | `capture.maxItemsPerSession` | `120` | 单会话观测上限 |
@@ -884,7 +894,7 @@ learn action=doctor      # root / skills / host-root / legacy / budget / sidecar
 node scripts/selftest.mjs
 ```
 
-`scripts/selftest.mjs` 是**独立、零依赖**的纯断言脚本（`check(label, condition, extra)`，失败即 `process.exit(1)`），25 节：脱敏与注入筛查、写锁与状态、专属根与规则手术、P0-1 回归与反捕获门槛、**真实对话里的假阳性回归**、观测窗口、**真实事件流与 callId 配对**、**用户自己的说法（不靠成语）**、**语言（英文对齐而不贬低中文）**、候选→确认→强化→合并→撤回、归属与销毁权、**采纳（逐个技能的授权，只写在 sidecar）**、curator 生命周期、工具边界、**探针（宿主说了算）**、**提供者契约（`validateCandidate` 不允许一行出错）**、迁移（看得见才搬 / 旧副本不能遮蔽新根）、常驻技能文件、**每个配置键都有读者**、账本（真实 hits 序列、轮转、有界读）、**宿主扩展点（守卫该拦的拦、提醒该静默时静默）**、**安全（变异测试没抓住的那几个守卫）**、真实签名解析。它**不碰真实的 `~/.dsh`**：每一节用 `<插件目录>/.selftest-home/<节名>` 做一次性的 DSH home。
+`scripts/selftest.mjs` 是**独立、零依赖**的纯断言脚本（`check(label, condition, extra)`，失败即 `process.exit(1)`），26 节：脱敏与注入筛查、写锁与状态、专属根与规则手术、**创建路径（深度 1、`skillctl lint` 决定性把关、fail closed）**、P0-1 回归与反捕获门槛、**真实对话里的假阳性回归**、观测窗口、**真实事件流与 callId 配对**、**用户自己的说法（不靠成语）**、**语言（英文对齐而不贬低中文）**、候选→确认→强化→合并→撤回、归属与销毁权、**采纳（逐个技能的授权，只写在 sidecar）**、curator 生命周期、工具边界、**探针（宿主说了算）**、**提供者契约（`validateCandidate` 不允许一行出错）**、迁移（看得见才搬 / 旧副本不能遮蔽新根）、常驻技能文件、**每个配置键都有读者**、账本（真实 hits 序列、轮转、有界读）、**宿主扩展点（守卫该拦的拦、提醒该静默时静默）**、**安全（变异测试没抓住的那几个守卫）**、真实签名解析。它**不碰真实的 `~/.dsh`**：每一节用 `<插件目录>/.selftest-home/<节名>` 做一次性的 DSH home。
 
 两件与真机安全有关的事：
 
@@ -894,7 +904,7 @@ node scripts/selftest.mjs
 当前实际状态（fork 分支 `master`，Linux；`README-FORK.md` 记录了这条基线是怎么来的）：
 
 ```
-925/926 checks passed, 1 FAILED
+991/992 checks passed, 1 FAILED
 
   FAIL  host — …: case does not matter on a drive path
 454/454 checks passed
@@ -912,7 +922,7 @@ node scripts/selftest.mjs
 
 | 脚本 | 用途 |
 |---|---|
-| `scripts/selftest.mjs` | 宿主半边：25 节断言，`npm test` |
+| `scripts/selftest.mjs` | 宿主半边：26 节断言，`npm test` |
 | `scripts/client-check.mjs` | 浏览器半边：把 `lib/client.js` 塞进一个假的 `window.__ModuleLoader__`，驱动**真的** `match`/`start`/`update`/`buildLocationData`，再用假的 `jsx` 渲染**真的**组件。它证明的是**折叠逻辑**——哪次调用该留一行、哪次该去重、失败的调用是不是被涂成失败、什么都没发生的回合是不是什么都不发布。它**证明不了外观**：这里没有浏览器，模拟渲染器不能替代真的看一眼 |
 | `scripts/replay-session.mjs` | 把**真实会话重放**给插件：`node scripts/replay-session.mjs --latest 1`。会话文件是一串**逐次追加拼接的 zstd 帧**，`zstdDecompressSync` 只解得出第一帧——脚本按 magic `28 b5 2f fd` 逐帧解再拼。这是最有说服力的验收方式 |
 | `scripts/purge-noise.mjs` | 用**插件自己的** `review.gatesFor()` 重判队列里的每条候选（清理工具不该有自己的质量主张），并合并账本里重复的拒收行。默认 dry-run，`--apply` 才写 |

@@ -44,6 +44,7 @@
     "scripts/replay-session.mjs",
     "scripts/purge-noise.mjs",
     "docs/shots/*.png",
+    "test-fixtures",
     "screenshots.json",
     "cordis.patch.yml",
     "icon.svg",

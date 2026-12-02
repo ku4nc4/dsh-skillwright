@@ -23,7 +23,7 @@
 
 import { execFileSync } from 'node:child_process';
 import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs';
-import { dirname, join } from 'node:path';
+import { basename, dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import { Capture } from '../lib/capture.js';
@@ -43,7 +43,7 @@ import {
   screenSkillBody,
   screenStatement,
 } from '../lib/sanitize.js';
-import { buildSkillBody, createSkills, fitDescription, parseFrontmatter, slugify } from '../lib/skills.js';
+import { SKILLCTL_PATH, buildSkillBody, createSkills, fitDescription, parseFrontmatter, slugify } from '../lib/skills.js';
 import { createStore, LEDGER_KEEP_ROTATED, LEDGER_ROTATE_BYTES, LESSONS_KEEP_ROTATED, LESSONS_ROTATE_BYTES, STATE_KEYS } from '../lib/storage.js';
 import { createTools } from '../lib/tools.js';
 import {
@@ -205,6 +205,8 @@ function makeWorld(home, overrides = {}) {
     root: config.skillsRoot,
     legacyRoot: config.legacySkillsRoot,
     protectedNames: managed.BUILTIN_PROTECTED,
+    managed,
+    languageFallback: config.language.fallback,
   });
   const capture = new Capture(config);
   const curator = createCurator({ store, skills, managed, config, ledger: store });
@@ -213,6 +215,23 @@ function makeWorld(home, overrides = {}) {
   const graph = createGraph({ config, store, skills, curator, managed, memoryRoot: null });
   const tools = createTools({ config, store, skills, managed, capture, review, curator, graph, logger });
   return { home, config, store, managed, skills, capture, curator, review, graph, tools, logger };
+}
+
+/**
+ * The upstream two-root layout, configured on purpose.
+ *
+ * The fork's default writes at depth 1 into the host's own skills root, so a
+ * dedicated `learned/` root only exists when a caller asks for it. The probe,
+ * provider and migration cases exercise that opt-in mode, and spelling it here
+ * keeps those cases from silently testing a configuration the plugin no longer
+ * ships by default.
+ */
+function makeDedicatedWorld(home, overrides = {}) {
+  return makeWorld(home, {
+    skillsRoot: join(home, 'skills', 'learned'),
+    legacySkillsRoot: join(home, 'skills'),
+    ...overrides,
+  });
 }
 
 /**
@@ -337,14 +356,18 @@ start('skills — the learned root and rule surgery');
 {
   const home = makeHome('skills');
   const { skills, managed } = makeWorld(home);
-  check('learned root is a dedicated directory', skills.learnedDir.endsWith(join('skills', 'learned')));
-  eq('learnedDir differs from the legacy root', skills.learnedDir === skills.legacyRoot, false);
+  // The fork writes at depth 1 into the root the host already scans. There is no
+  // second root by default, and `legacyRoot` is null rather than a second name
+  // for the same folder (a non-null alias would let the migration dedupe a file
+  // against itself).
+  eq('the skills root is the host root itself', skills.learnedDir, join(home, 'skills'));
+  eq('there is no second root by default', skills.legacyRoot, null);
+  eq('and nothing claims a dedicated root', skills.hasDedicatedRoot(), false);
 
-  // Until the host has confirmed it can see the dedicated root, writes must stay
-  // in the shared root — an invisible skill is a lost skill.
+  // Writes no longer wait for a probe: the target root IS the visible one.
   eq('the dedicated root starts unproven', skills.isLive(), false);
   const early = skills.write('early-skill', { description: 'd', body: '# 早期\n', meta: {} });
-  check('an unproven root gets no new skills', early.file.startsWith(skills.legacyRoot), early.file);
+  check('a write lands at depth 1 under the host root', early.file.startsWith(skills.learnedDir), early.file);
 
   skills.setLive(true);
   const created = skills.write('demo-skill', {
@@ -429,6 +452,190 @@ start('skills — the learned root and rule surgery');
   const removed = skills.removeRule('durable-preferences', rules[0].id);
   eq('removeRule removes it', removed.ok, true);
   eq('readRules is empty again', skills.readRules('durable-preferences').length, 0);
+}
+
+// ============================================================ 3b. create path
+//
+// The fork's create funnel: a NEW skill lands at `<host skills root>/<name>/
+// SKILL.md` (depth 1), the library's own linter decides whether it may stay,
+// and authorship + consent are recorded together on the way out.
+//
+// The fixture directory is a small, real library skill rather than an invented
+// one: the refusal cases need a name that already exists, and the later
+// proposal/apply work needs a file with a `metadata:` block and
+// `disable-model-invocation: true` to prove those survive a write.
+
+start('create path — depth-1 creation, gated by skillctl lint');
+{
+  const home = makeHome('create');
+  const { skills, managed } = makeWorld(home);
+  const fixture = fileURLToPath(new URL('../test-fixtures/library/fx-library-original/SKILL.md', import.meta.url));
+  const originalDir = join(home, 'skills', 'fx-library-original');
+  mkdirSync(originalDir, { recursive: true });
+  writeFileSync(join(originalDir, 'SKILL.md'), readFileSync(fixture, 'utf8'), 'utf8');
+  const originalBytes = readFileSync(join(originalDir, 'SKILL.md'), 'utf8');
+
+  check('the linter this host gates on exists', existsSync(SKILLCTL_PATH), SKILLCTL_PATH);
+  eq('the module reads skills from the host root itself', skills.learnedDir, join(home, 'skills'));
+  eq('a create does not need the (retired) live probe', skills.isLive(), false);
+
+  // --- the happy path -------------------------------------------------------
+  const zhBody = '# 构建排障\n\n## 规则\n\n- 先跑 `node --check lib/text.js`，语法错比行为错更早暴露。\n';
+  const first = skills.create({
+    name: 'fx-new-skill',
+    description: '构建失败时的排查顺序',
+    body: zhBody,
+    language: 'zh',
+    provenance: { sample: '以后构建挂了先看语法，别先怀疑测试', source: 'learn-review' },
+  });
+  eq('create succeeds', first.ok, true);
+  eq('the returned path is the skill file', first.path, join(home, 'skills', 'fx-new-skill', 'SKILL.md'));
+  eq('depth 1: the skill dir sits directly under the host root', dirname(dirname(first.path)), join(home, 'skills'));
+  check('the file is on disk', existsSync(first.path));
+  const firstText = readFileSync(first.path, 'utf8');
+  const firstMeta = parseFrontmatter(firstText).meta;
+  eq('frontmatter parses', firstMeta.name, 'fx-new-skill');
+  eq('the description is carried verbatim', firstMeta.description, '构建失败时的排查顺序');
+  check(
+    'frontmatter carries metadata.source: learn',
+    /^metadata:\n {2}source: learn\n/m.test(firstText),
+    firstText.slice(0, 200),
+  );
+  check('and the verified date and model tier', /^ {2}verified: "\d{4}-\d{2}-\d{2}"\n {2}tier: model$/m.test(firstText), firstText);
+  check('the body language follows the input (no translation)', firstText.includes('先跑 `node --check lib/text.js`'));
+  eq('the resolved language is reported', first.language, 'zh');
+  eq('and says where it came from', first.languageSource, 'requested');
+  eq('a requested language is not a mismatch', first.languageMismatch, false);
+  sameList('the new skill directory holds only SKILL.md', readdirSync(dirname(first.path)), ['SKILL.md']);
+
+  // Creating is its own vouching: BOTH authorship and consent, never one.
+  eq('a created skill is owned by the loop', managed.isManaged('fx-new-skill'), true);
+  eq('and explicitly adopted', managed.isAdopted('fx-new-skill'), true);
+  eq('and recorded as created by learn', managed.createdBy('fx-new-skill'), 'learn');
+  eq('a brand-new name is owned, not left unowned', managed.facts('fx-new-skill').owner, 'dsh-learn');
+  check('the adoption carries its timestamp', typeof managed.facts('fx-new-skill').adoptedAt === 'string');
+  eq('the sidecar records the real rule count, not zero', managed.facts('fx-new-skill').rules, 1);
+
+  // The funnel refuses to create half a skill: no sidecar, no create.
+  const orphan = createSkills({ root: join(home, 'skills'), legacyRoot: join(home, 'skills') });
+  eq('a create without the sidecar is refused', orphan.create({ name: 'fx-orphan', description: 'd', body: '# x\n' }).ok, false);
+  eq('and nothing landed', existsSync(join(home, 'skills', 'fx-orphan')), false);
+
+  // Built-in protected names are the one exemption: the loop writes them through
+  // its own funnel and they are never adoption-gated. The skip is reported, not
+  // disguised as a successful adoption.
+  const builtinWorld = makeWorld(makeHome('create-protected'));
+  const builtin = builtinWorld.skills.create({ name: 'durable-preferences', description: 'd', body: '# 偏好\n\n## 规则\n' });
+  eq('a protected built-in can still be created', builtin.ok, true);
+  eq('but adoption is not applicable to it', builtin.adopted, false);
+  eq('and the skip says why', builtin.adoptionSkipped, 'protected');
+  eq('while authorship is still recorded', builtinWorld.managed.isManaged('durable-preferences'), true);
+
+  // --- a second create is refused, and changes nothing ----------------------
+  const before = readFileSync(first.path, 'utf8');
+  const again = skills.create({ name: 'fx-new-skill', description: 'again', body: '# again\n', language: 'en' });
+  eq('a second create with the same name is refused', again.ok, false);
+  check('the refusal says the skill exists', /已存在/.test(String(again.reason)), again.reason);
+  eq('the existing file is untouched', readFileSync(first.path, 'utf8'), before);
+  eq('and ownership was not re-claimed', managed.facts('fx-new-skill').owner, 'dsh-learn');
+
+  // --- names and collisions -------------------------------------------------
+  const badName = skills.create({ name: 'fx_bad_name', description: 'd', body: '# x\n' });
+  eq('a name outside the kebab-case grammar is refused', badName.ok, false);
+  check('and the refusal quotes the host rule', /技能名不合法/.test(String(badName.reason)) && /dsh-skill/.test(String(badName.reason)), badName.reason);
+  eq('nothing landed for the bad name', existsSync(join(home, 'skills', 'fx_bad_name')), false);
+
+  // An existing skill is NEVER overwritten, and a create must not claim it.
+  managed.setAdopted('fx-library-original', true);
+  const clash = skills.create({ name: 'fx-library-original', description: 'steal', body: '# steal\n', language: 'en' });
+  eq('an existing library skill is refused', clash.ok, false);
+  eq('the original is byte-identical', readFileSync(join(originalDir, 'SKILL.md'), 'utf8'), originalBytes);
+  eq('creating does not claim an existing adopted original', managed.isManaged('fx-library-original'), false);
+  eq('the adoption-only record keeps owner: null', managed.facts('fx-library-original').owner, null);
+  eq('and consent is unchanged', managed.isAdopted('fx-library-original'), true);
+
+  // A directory that is not a skill is not ours to fill either.
+  mkdirSync(join(home, 'skills', 'fx-dir-collision'), { recursive: true });
+  writeFileSync(join(home, 'skills', 'fx-dir-collision', 'draft.txt'), 'user draft\n', 'utf8');
+  const collision = skills.create({ name: 'fx-dir-collision', description: 'd', body: '# x\n' });
+  eq('a directory collision is refused', collision.ok, false);
+  eq('the user draft survives', readFileSync(join(home, 'skills', 'fx-dir-collision', 'draft.txt'), 'utf8'), 'user draft\n');
+  eq('and no SKILL.md was invented beside it', existsSync(join(home, 'skills', 'fx-dir-collision', 'SKILL.md')), false);
+
+  // --- language: no "und" body ---------------------------------------------
+  // `123`/`456` has no letters at all, so detection honestly says `und`.
+  const undBody = '# 123\n\n- 456\n- 789\n';
+  const fallsBack = skills.create({
+    name: 'fx-und-fallback',
+    description: '没有检测信号时按配置的兜底语言记录',
+    body: undBody,
+    language: 'und',
+  });
+  eq('an undetectable body is still created', fallsBack.ok, true);
+  eq('and is not recorded as und', fallsBack.language, 'en');
+  eq('the last-resort source is documented', fallsBack.languageSource, 'default');
+  check('the body itself is untouched', readFileSync(fallsBack.path, 'utf8').includes('123'));
+
+  const pinned = makeWorld(makeHome('create-pinned'), { language: { fallback: 'zh' } });
+  const pinnedUnd = pinned.skills.create({
+    name: 'fx-und-pinned',
+    description: '没有检测信号时按配置的兜底语言记录',
+    body: undBody,
+    language: 'und',
+  });
+  eq('a pinned config fallback answers the und case', pinnedUnd.language, 'zh');
+  eq('and is reported as the config fallback', pinnedUnd.languageSource, 'config-fallback');
+
+  // Detection over the session evidence beats detection over a command-heavy body.
+  const evidence = skills.create({
+    name: 'fx-und-evidence',
+    description: '命令很多、正文没有语言信号，但会话证据是中文',
+    body: undBody,
+    language: 'auto',
+    provenance: { sample: '这里应该先跑构建再提交，别每次都忘了', source: 'learn-review' },
+  });
+  eq('the session evidence decides the language', evidence.language, 'zh');
+  eq('and the source says so', evidence.languageSource, 'detected');
+
+  // A pinned language that disagrees with the body is REPORTED, not "fixed"
+  // by translating somebody else's text.
+  const mismatch = skills.create({
+    name: 'fx-lang-mismatch',
+    description: '请求英文但正文是中文',
+    body: '# 构建排障\n\n- 先跑测试再提交。\n',
+    language: 'en',
+  });
+  eq('a mismatched create still writes', mismatch.ok, true);
+  eq('and flags the mismatch', mismatch.languageMismatch, true);
+  eq('the requested language is what is recorded', mismatch.language, 'en');
+  check('the Chinese body is not translated', readFileSync(mismatch.path, 'utf8').includes('先跑测试再提交'));
+
+  // --- the rule budget does not apply to a create --------------------------
+  // 116 of the 243 skills in this machine's library exceed the 9000-char
+  // umbrella ceiling; a new skill is not an append, so the ceiling is not a
+  // reason to refuse one.
+  const longBody = '# 长技能\n\n## 规则\n\n- 中'.repeat(1) + '文'.repeat(20000);
+  const long = skills.create({ name: 'fx-long-skill', description: '正文远超伞的字符上限，仍然应该建得出来', body: longBody, language: 'zh' });
+  eq('a 20 000-character body succeeds', long.ok, true);
+  check('the long body really landed past the umbrella ceiling', readFileSync(long.path, 'utf8').replace(/^---[\s\S]*?---\n/, '').length > 9000);
+
+  // --- the lint gate: fail closed, roll the whole directory back -----------
+  const gated = skills.create({
+    name: 'fx-lint-gated',
+    description: '正文指向一个不存在的 references 文件，lint 必须拦住它',
+    body: '# lint 门\n\n- 详见 `references/does-not-exist.md`。\n',
+    language: 'zh',
+  });
+  eq('a create the linter rejects is refused', gated.ok, false);
+  check('the reason is the linter line, not a generic failure', /pointer target missing/.test(String(gated.reason)), gated.reason);
+  eq('the rolled-back skill directory is gone', existsSync(join(home, 'skills', 'fx-lint-gated')), false);
+  eq('and nothing was claimed for it', managed.facts('fx-lint-gated'), null);
+  eq('the rollback is reported', gated.rolledBack, true);
+
+  // --- the fixture really is a library skill -------------------------------
+  const listed = skills.list().map((entry) => entry.name);
+  check('the fixture copy is visible in the library root', listed.includes('fx-library-original'));
+  check('and every created skill is visible beside it', ['fx-new-skill', 'fx-und-fallback', 'fx-und-evidence', 'fx-lang-mismatch', 'fx-long-skill'].every((name) => listed.includes(name)), listed);
 }
 
 // ============================================================ 4. text
@@ -1589,7 +1796,9 @@ start('review — propose, promote, reinforce, consolidate, undo');
   });
   check('the internal remember API refuses injection without relying on the tool wrapper', directInjection.ok === false && directInjection.checks?.[0]?.code === 'injection', directInjection);
 
-  const doctor = review.doctor({ customRoots: [] });
+  // The two-root contract the probe/provider pair exists for; the fork's
+  // default install does not use it, so the mode is named rather than assumed.
+  const doctor = review.doctor({ customRoots: [], dedicatedRoot: true });
   check('doctor returns checks', Array.isArray(doctor.checks) && doctor.checks.length > 0);
   check(
     'doctor notices the root is not registered with the host',
@@ -1619,7 +1828,7 @@ start('review — propose, promote, reinforce, consolidate, undo');
   // alone. Doctor has to tell them apart by ownership, or the self-check stays
   // red forever over a file this plugin must never touch. A fresh world keeps
   // the two cases apart — the world above already stranded one of ours.
-  const clean = makeWorld(makeHome('review-doctor'));
+  const clean = makeDedicatedWorld(makeHome('review-doctor'));
   const legacyCheck = () => clean.review.doctor({ customRoots: [] }).checks.find((entry) => entry.id === 'legacy') || {};
   clean.skills.write('hand-written', { description: '用户自己写的', body: '# x\n' });
 
@@ -2239,7 +2448,11 @@ start('tools — the model-facing boundary');
   eq('the tool name matches the host contract', tools.skillManage.name, 'learn_skill_manage');
 
   const status = await call(tools.learn, { action: 'status' });
-  check('status reports the learned dir', String(JSON.stringify(status)).includes('learned'));
+  check(
+    'status reports the write target',
+    String(JSON.stringify(status)).includes(skills.learnedDir) && /宿主技能根|深度 1/.test(String(status)),
+    status,
+  );
 
   // The session-scoped line has to work when the model does NOT name a session,
   // because it never does: it calls `learn action=status` from inside the session it
@@ -2427,7 +2640,10 @@ start('tools — the model-facing boundary');
 start('probe — the host decides whether the folder is real');
 {
   const home = makeHome('probe');
-  const { skills, store, tools, managed } = makeWorld(home);
+  // A dedicated root is an opt-in configuration now: the default writes at
+  // depth 1 into the host's own skills directory and never probes. These cases
+  // pin the two-root mode explicitly, which is the only mode that has a probe.
+  const { skills, store, tools, managed } = makeDedicatedWorld(home);
   const probeDir = join(skills.learnedDir, 'learn-root-probe');
 
   const blind = await probeLearnedRoot({ ctx: {}, skills, store });
@@ -2688,7 +2904,7 @@ start('migration — nothing moves until the host can see the folder');
   mkdirSync(join(home, 'skills', 'my-own-skill'), { recursive: true });
   writeFileSync(join(home, 'skills', 'my-own-skill', 'SKILL.md'), '---\nname: my-own-skill\n---\nmine\n', 'utf8');
 
-  const { skills, managed, store } = makeWorld(home);
+  const { skills, managed, store } = makeDedicatedWorld(home);
   const ours = skills.list().filter((entry) => managed.BUILTIN_PROTECTED.includes(entry.name));
   eq('our legacy skill is visible', ours.some((entry) => entry.name === 'self-learning-loop'), true);
 
@@ -2727,7 +2943,7 @@ start('migration — a duplicate is judged by content and mtime, never by locati
 
   // --- direction 1: the dedicated copy is newer, so it survives ---
   const home = makeHome('shadow');
-  const { skills, managed, store } = makeWorld(home);
+  const { skills, managed, store } = makeDedicatedWorld(home);
   skills.setLive(true);
   const version = (body) => `---\nname: self-learning-loop\ndescription: d\n---\n\n## 规则\n\n- 旧：${body} <!-- r:aa -->\n`;
   // Paths are spelled out rather than derived, so the fixture cannot be fooled by
@@ -2753,7 +2969,7 @@ start('migration — a duplicate is judged by content and mtime, never by locati
 
   // --- direction 2 (THE P0): the shared copy is newer, so IT survives ---
   const home2 = makeHome('shadow-p0');
-  const world2 = makeWorld(home2);
+  const world2 = makeDedicatedWorld(home2);
   world2.skills.setLive(true);
   const flat2 = join(home2, 'skills', 'self-learning-loop', 'SKILL.md');
   const learned2 = join(world2.skills.learnedDir, 'self-learning-loop', 'SKILL.md');
@@ -2779,7 +2995,7 @@ start('migration — a duplicate is judged by content and mtime, never by locati
 
   // --- direction 3: a write during the activation window does not create a duplicate at all ---
   const home3 = makeHome('write-target');
-  const world3 = makeWorld(home3);
+  const world3 = makeDedicatedWorld(home3);
   // The skill lives in the shared root and the probe has not answered yet. `write()`
   // must follow the skill, not `activeRoot()` — otherwise this very call is what
   // manufactures the duplicate that the migration then has to adjudicate.
@@ -2809,7 +3025,8 @@ start('skillfile — the always-on skill file');
   const { skills, managed } = makeWorld(home);
   const body = defaultSkillText();
   check('the body documents the propose-vs-write split', /候选|proposal|确认/.test(body));
-  check('the body documents the dedicated folder', /learned/.test(body));
+  check('the body documents the depth-1 disk layout', /skills\/<name>\/SKILL\.md/.test(body));
+  check('and no longer sells a separate learned/ folder', !body.includes('learned/'));
   check('the body has no unescaped braces', !body.includes('{{'));
   check('the description fits the host budget', DEFAULT_SKILL_DESCRIPTION.length <= 500);
 
@@ -3094,7 +3311,7 @@ start('host — the guard refuses the wrong door and the nudge stays quiet when 
   // both directions.
   check(
     'climbing out and back in is still the same door',
-    typeof denies('write', { file_path: `${learned}/x/../../learned/x/SKILL.md` }) === 'string',
+    typeof denies('write', { file_path: `${learned}/x/../../${basename(learned)}/x/SKILL.md` }) === 'string',
   );
   check(
     'a path that genuinely leaves the skill library is not ours to police',
@@ -3123,9 +3340,12 @@ start('host — the guard refuses the wrong door and the nudge stays quiet when 
       { skills, managed },
     ) === 'string',
   );
-  // The shared root holds other people's skills. Refusing those would be this
-  // plugin forbidding edits to files it does not own.
-  check("someone else's skill in the shared root is not ours to block", allows('write', { file_path: join(flat, 'zz-user-probe', 'SKILL.md') }));
+  // One root: `learned` IS the library, so every `skills/<name>/SKILL.md` is
+  // denied — that is the fork's stated guard scope (create/propose only), and
+  // Task 6 adds the `references/`, `assets/` and `_inbox.md` exemptions on top.
+  // The per-skill shared-root branch is still reachable, but only in the opt-in
+  // two-root mode, which the migration section pins.
+  check("another person's skill file is refused in the one root", typeof denies('write', { file_path: join(flat, 'zz-user-probe', 'SKILL.md') }) === 'string');
 
   // isInside, on its own: the whole guard rests on this being exact.
   eq('a child is inside', isInside(join(learned, 'a', 'b.md'), learned), true);
