@@ -4747,7 +4747,10 @@ start('remote face — the five panel methods the sidebar calls');
     return { dir, file: join(dir, 'SKILL.md'), text };
   };
 
-  const face = createPanelFace({ managed, proposals, skills, curator });
+  // The face's ledger sink. Adoption rows are asserted below; every other
+  // write path in this section goes through `review`/`skills`, not here.
+  const ledgerRows = [];
+  const face = createPanelFace({ managed, proposals, skills, curator, ledger: (row) => ledgerRows.push(row) });
   const { contribution } = face;
 
   // --- the descriptor table is what the registry validates ----------------
@@ -4942,6 +4945,16 @@ start('remote face — the five panel methods the sidebar calls');
   const adoptedNow = face.service.setAdopted('fx-face-original', true);
   eq('toggling an already-adopted skill succeeds', adoptedNow.ok, true);
   eq('and reports the resulting state', adoptedNow.adopted, true);
+  // Adoption is the one toggle that grants FUTURE write permission — an adopted
+  // skill is one the loop may propose a patch against — and it used to leave no
+  // ledger row at all, so "who let the loop touch this skill" was unanswerable
+  // from the data directory. `managed.js` has no ledger dependency by design, so
+  // every writer takes one from its caller; the panel face was the caller that
+  // forgot. Both directions are asserted because a withdrawal is equally a
+  // consent decision.
+  const adoptRows = ledgerRows.filter((row) => row.action === 'skill.adopt' || row.action === 'skill.unadopt');
+  check('an adoption leaves a ledger row', adoptRows.some((row) => row.action === 'skill.adopt' && row.skill === 'fx-face-original' && row.adopted === true));
+  check('and the row names the skill and carries the stamp', adoptRows.every((row) => typeof row.skill === 'string' && row.skill.length > 0 && 'adoptedAt' in row));
   eq('a second identical call reports the same state', face.service.setAdopted('fx-face-original', true).adopted, true);
   eq('the sidecar still says adopted', managed.isAdopted('fx-face-original'), true);
   const withdrawn = face.service.setAdopted('fx-face-original', false);

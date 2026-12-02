@@ -69,8 +69,8 @@ Verified on a real library of 247 skills. The numbers below are counted by the t
 typed by hand.
 
 ```
-31 sections 1672 assertions
-1671/1672 checks passed, 1 FAILED
+31 sections 1674 assertions
+1673/1674 checks passed, 1 FAILED
 ```
 
 - `npm test` — **31 sections, 1672 assertions** on the host half, **843 assertions** on the
