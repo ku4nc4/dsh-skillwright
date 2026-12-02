@@ -37,7 +37,20 @@ let frame = null;
 globalThis.window = { __ModuleLoader__: { load(value) { frame = value; } } };
 await import(pathToFileURL(TARGET).href);
 ok('the file registers exactly one module frame', frame !== null);
-eq('frame id', frame?.id, 'dsh-learn');
+/**
+ * The id is NOT a free choice: `dsh-client-modules` keys its boot graph by the
+ * PACKAGE NAME, then asserts `this.factories.has(id)` after the bundle runs
+ * (`dsh-client-modules/src/client/system.ts:304,321`). A frame that registers any
+ * other string loads without error and is then thrown away — the page reports
+ * `loaded without registering "<package>"`, which is what happened live with
+ * `id: 'dsh-learn'` in a package called `dsh-learn-fork`.
+ *
+ * So the expectation is read from package.json rather than written here. The old
+ * line compared the source's literal to the same literal, which is a test that
+ * cannot fail: it agreed with the bug in both directions.
+ */
+const manifest = JSON.parse(readFileSync(join(HERE, '..', 'package.json'), 'utf8'));
+eq('frame id is the package name the loader keys the graph by', frame?.id, manifest.name);
 ok('frame exposes a factory', typeof frame?.factory === 'function');
 
 const jsx = (type, props, key) => ({ type, props: key === undefined ? { ...props } : { ...props, key } });

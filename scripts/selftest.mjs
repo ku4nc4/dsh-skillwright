@@ -71,6 +71,7 @@ import {
   looksLikeIncidentReport,
   looksLikeStatusReport,
   looksLikeToolEnvelope,
+  looksLikeStackDump,
   looksTransientToolError,
   looksOneOff,
   tokenize,
@@ -2908,6 +2909,28 @@ start('regression — the false positives the LIVE run actually produced');
   ];
   eq('a transient edit error is recognised', looksLikeToolEnvelope(transientEdits[0]), true);
   eq('and so is the replace_all variant', looksTransientToolError(transientEdits[1]), true);
+  // The fixtures above use a BACKSLASH path ("lib\\review.js"), which only a Windows
+  // drive/UNC regex recognises — and this repo runs on POSIX. So the one path branch in
+  // `looksLikeToolEnvelope` that the suite exercised was the branch that cannot fire on
+  // the machine the plugin actually learns on. On Linux the check silently returned
+  // false for POSIX paths and every raw tool error was filed as a lesson: three of them
+  // reached the queue as "apply_patch: Error: Patch rejected…" / "EISDIR: illegal
+  // operation on a directory" before anyone noticed.
+  //
+  // These are the same errors with the paths this repo really has. They are the actual
+  // guarantee: an envelope is refused whatever the path separator.
+  const posixTransientEdits = [
+    'edit: Error: old_string was not found in "lib/review.js"',
+    'edit: Error: old_string matched 2 times in "lib/review.js"; provide a more specific old_string or set replace_all to true',
+  ];
+  for (const [i, text] of posixTransientEdits.entries()) {
+    eq(`a POSIX-path transient edit error #${i + 1} is recognised`, looksLikeToolEnvelope(text), true);
+    eq(
+      `and POSIX-path transient edit error #${i + 1} is refused, not learned from`,
+      gateObservation({ statement: text, kind: 'RECOVERED_FAILURE', resolved: true }, { source: 'auto-tool' }).ok,
+      false,
+    );
+  }
   for (const [i, text] of transientEdits.entries()) {
     eq(
       `transient edit error #${i + 1} is refused, not learned from`,
@@ -2915,6 +2938,47 @@ start('regression — the false positives the LIVE run actually produced');
       false,
     );
   }
+  // A raw STACK TRACE is the third shape, and the one the POSIX fix did NOT close:
+  // it carries no `Error:` envelope (the word arrives mid-line, after a `^`), so
+  // `looksLikeToolEnvelope` correctly says no — and then nothing else objected,
+  // because `looksLikeError` was satisfied by the word "Error" and the stack frames
+  // made it look specific. Live leak #2 was exactly this. Frames are a machine
+  // recounting a crash, not a procedure: the lesson has to state the CAUSE and the
+  // FIX, which no frame does.
+  const stackDumps = [
+    'bash: return binding.readFileUtf8(path, stringToFlags(options.flag)); ^ Error: EISDIR: illegal operation on a directory, read at readFileSync (node:fs:624:20) at Object.read (file:///root/x/lib/skills.js:1235:37)',
+    'TypeError: x is not a function\n    at run (/root/proj/lib/a.js:10:5)\n    at processTicksAndRejections (node:internal/process/task_queues:95:5)',
+  ];
+  for (const [i, text] of stackDumps.entries()) {
+    eq(`a raw stack trace #${i + 1} is refused`, looksLikeStackDump(text), true);
+    eq(
+      `and raw stack trace #${i + 1} is not learned from`,
+      gateObservation({ statement: text, kind: 'RECOVERED_FAILURE', resolved: true }, { source: 'auto-tool' }).ok,
+      false,
+    );
+  }
+  // The other direction, which is the whole point: a rule that NAMES the cause and
+  // the fix still passes even though it mentions the same error. Otherwise the new
+  // gate would just be a ban on ever learning from a failure.
+  //
+  // (The wording avoids opening with `Read` — that is on purpose, not style. The
+  // deliberation gate treats a sentence starting with a past-tense narration verb as
+  // agent monologue, and the first draft of this fixture opened with exactly that
+  // and was refused for a reason that had nothing to do with stack dumps. Worth
+  // knowing when writing a lesson, so it is written down here rather than
+  // re-discovered.)
+  check(
+    'a lesson about an EISDIR that states the cause and the fix still passes',
+    gateObservation(
+      {
+        statement:
+          '`readFileSync` on a directory throws `EISDIR`; point it at `<dir>/SKILL.md`, or use `readdirSync` when the target may be a folder.',
+        kind: 'RECOVERED_FAILURE',
+        resolved: true,
+      },
+      { source: 'auto-tool' },
+    ).ok,
+  );
   // The positive control has to be a statement with a MECHANISM in it — that is
   // exactly what the four strings above lack, and it is why they were noise.
   check(
@@ -2929,6 +2993,22 @@ start('regression — the false positives the LIVE run actually produced');
       { source: 'auto-tool' },
     ).ok,
   );
+  // The three statements that actually reached the live queue on 2026-12-02, verbatim
+  // where the queue kept them. All three are raw host error output, and the Windows-only
+  // path regex let every one through on Linux. Pinned so the leak stays a failing test
+  // and not a memory.
+  const leakedFromLive = [
+    'apply_patch: Error: Patch rejected before any change (1 problems): - operation 1 (update /root/dsh-learn-fork/scripts/selftest.mjs, patch line 2): cannot patch "/root/dsh-learn-fork/scripts/selftest.mjs": hunk at patch line 3 (oldLines) does not match',
+    'bash: return binding.readFileUtf8(path, stringToFlags(options.flag)); ^ Error: EISDIR: illegal operation on a directory, read at readFileSync (node:fs:624:20) at Object.read (file:///root/dsh-learn-fork/lib/skills.js:1235:37)',
+    'apply_patch: Error: Patch rejected before any change (1 problems): - operation 1 (update /root/dsh-learn-fork/lib/review.js, patch line 2): cannot patch "/root/dsh-learn-fork/lib/review.js": hunk at patch line 3 (oldLines) does not match',
+  ];
+  for (const [i, text] of leakedFromLive.entries()) {
+    eq(
+      `live leak #${i + 1} (a raw host error on a POSIX box) is refused`,
+      gateObservation({ statement: text, kind: 'RECOVERED_FAILURE', resolved: true }, { source: 'auto-tool' }).ok,
+      false,
+    );
+  }
   // A lesson that merely opens with a number must not be mistaken for a listing.
   eq('one numbered line is not a listing', looksLikeDataDump('1: 先用 pnpm 装依赖，再跑 node --check'), false);
 
