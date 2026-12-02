@@ -3859,7 +3859,9 @@ start('curator — one idle basis, seed-first-tick, archive-only');
 
   // Archive-only lifecycle over a skill that has not been touched in 40 days.
   skills.write('old-skill', { description: 'd', body: '# old\n' });
-  managed.claim('old-skill', { kind: 'class', source: 'test' });
+  // `createdBy: 'learn'` is what makes it archivable (the scope test below is
+  // the one that proves a record alone is not enough).
+  managed.claim('old-skill', { kind: 'class', source: 'test', createdBy: 'learn' });
   const file = skills.fileFor('old-skill');
   const old = Date.now() - 40 * 24 * 3600 * 1000;
   utimesSync(file, new Date(old), new Date(old));
@@ -3869,6 +3871,194 @@ start('curator — one idle basis, seed-first-tick, archive-only');
   check('it was archived, not deleted', existsSync(join(store.dirs.archive, 'skills')));
 
   check('pin can be set', Boolean(curator.setPinned('owned-skill', true)));
+}
+
+// ======================================================== 8b. curator scope
+//
+// The permission this fork withholds. A skill library on a real machine is ~243
+// skills the USER wrote; this plugin has no history for any of them, so every
+// use counter starts at 0 and the upstream "loads >= 3 keeps it alive" lifeboat
+// cannot fire on the first pass. Gating on `isManaged` (a sidecar record
+// existing) or on adoption therefore means the first idle pass archives a large
+// slice of the user's library. Authorship is the only thing that may grant the
+// move: `createdBy === 'learn'`, which is null for every original.
+start('curator scope — only skills this loop created are ever archived');
+{
+  const home = makeHome('curator-scope');
+  const { curator, store, skills, managed, tools, review } = makeWorld(home);
+  const LONG_AGO = Date.now() - 40 * 24 * 3600 * 1000;
+  /** Backdate a skill's file so the day-based thresholds see an old skill. */
+  const age = (name) => utimesSync(skills.fileFor(name), new Date(LONG_AGO), new Date(LONG_AGO));
+  const row = (name) => curator.snapshot().skills.find((entry) => entry.name === name) || {};
+  const learned = (name, body = '# made\n') =>
+    skills.create({
+      name,
+      description: `自测用：${name}`,
+      body,
+      language: 'zh',
+      provenance: { source: 'learn' },
+    });
+
+  // A line the owner wrote. One adopted (consent recorded, `owner: null`), one
+  // never recorded at all — Task 6's `managed.facts(name) === null` case. Both
+  // are old enough to be archived under every upstream gate.
+  skills.write('fx-scope-adopted', { description: '用户原创，已采纳', body: '# mine\n' });
+  managed.setAdopted('fx-scope-adopted', true);
+  age('fx-scope-adopted');
+  eq('an adopted original is not owned by the loop', managed.isManaged('fx-scope-adopted'), false);
+  eq('and has no creator', managed.createdBy('fx-scope-adopted'), null);
+  skills.write('fx-scope-unrecorded', { description: '用户原创，从未入账', body: '# hand\n' });
+  age('fx-scope-unrecorded');
+  eq('a never-recorded user skill has no sidecar record', managed.facts('fx-scope-unrecorded'), null);
+  // The other half of the same hazard, and the one a real library is made of: a
+  // record that says this plugin owns the FILE (a pre-fork record, an imported
+  // or migrated skill, the umbrella `claimExisting` writes) whose `createdBy` is
+  // null. Ownership is not authorship; gating on `isManaged` archives this one.
+  // A 243-skill library carrying such records would lose that slice on the first
+  // idle pass, because every use counter starts at 0 and the `loads >= 3`
+  // lifeboat cannot fire yet.
+  skills.write('fx-scope-owned-old', { description: '归属有记录，但不是循环创建的', body: '# imported\n' });
+  managed.claim('fx-scope-owned-old', { kind: 'umbrella', source: 'adopted' });
+  age('fx-scope-owned-old');
+  eq('the record claims ownership of the file', managed.isManaged('fx-scope-owned-old'), true);
+  eq('but not authorship', managed.createdBy('fx-scope-owned-old'), null);
+
+  // The loop's own skills, in the three states that matter.
+  eq('the loop can create a fixture', learned('fx-scope-learned').ok, true);
+  eq('and is recorded as its author', managed.createdBy('fx-scope-learned'), 'learn');
+  age('fx-scope-learned');
+  eq('a pinned loop skill can be created', learned('fx-scope-pinned').ok, true);
+  curator.setPinned('fx-scope-pinned', true);
+  age('fx-scope-pinned');
+  eq('a loaded loop skill can be created', learned('fx-scope-loaded').ok, true);
+  managed.recordUse('fx-scope-loaded', { session: 's1', at: new Date().toISOString() });
+  age('fx-scope-loaded');
+  eq('a well-used loop skill can be created', learned('fx-scope-well-used').ok, true);
+  // Three loads, all at the OLD clock: a recent load would make `ageDays` small
+  // on its own, and the keep-alive would then survive its own deletion.
+  for (const session of ['s1', 's2', 's3']) {
+    managed.recordUse('fx-scope-well-used', { session, at: new Date(LONG_AGO).toISOString() });
+  }
+  age('fx-scope-well-used');
+
+  // The interface the rest of the fork consumes, asserted directly: authorship
+  // is the whole rule, and it is a boolean for every name (recorded or not).
+  eq('the loop is its own author', curator.eligible('fx-scope-learned'), true);
+  eq('an adopted original is not eligible', curator.eligible('fx-scope-adopted'), false);
+  eq('a never-recorded original is not eligible', curator.eligible('fx-scope-unrecorded'), false);
+  eq('an owned-but-not-authored skill is not eligible', curator.eligible('fx-scope-owned-old'), false);
+  eq('an unknown name is not eligible', curator.eligible('fx-scope-nowhere'), false);
+
+  eq('an old adopted original is reported stale, never archived', row('fx-scope-adopted').action, 'stale');
+  eq('an old never-recorded original is reported stale too', row('fx-scope-unrecorded').action, 'stale');
+  eq('a managed but not loop-created skill is reported stale, never archived', row('fx-scope-owned-old').action, 'stale');
+  eq('the loop-created skill is the archive candidate', row('fx-scope-learned').action, 'archive');
+  eq('a pinned loop skill is skipped outright', row('fx-scope-pinned').action, 'skip');
+  eq('a recently loaded loop skill is kept, not archived', row('fx-scope-loaded').action, 'keep');
+  eq('three old loads keep a loop skill at stale', row('fx-scope-well-used').action, 'stale');
+  eq('ownership and archive eligibility are different questions', row('fx-scope-adopted').managed, false);
+  eq('a managed row can still be ineligible', row('fx-scope-owned-old').managed, true);
+  eq('and carry the eligibility answer separately', row('fx-scope-owned-old').eligible, false);
+
+  // The pass itself. Exactly one directory may move.
+  const learnedFile = skills.fileFor('fx-scope-learned');
+  const learnedBytes = readFileSync(learnedFile, 'utf8');
+  // A preview is held to the same scope: it is the same snapshot.
+  const preview = curator.run({ dryRun: true, force: true });
+  sameList('a dry run previews only the loop-created archive', (preview.moved || []).map((entry) => entry.name), ['fx-scope-learned']);
+  eq('and the dry run moves nothing', skills.exists('fx-scope-learned'), true);
+  const pass = curator.run({ dryRun: false, force: true });
+  const movedNames = (pass.moved || []).map((entry) => entry.name);
+  sameList('only the loop-created skill is archived', movedNames, ['fx-scope-learned']);
+  eq('the live copy is gone', skills.exists('fx-scope-learned'), false);
+  eq('the adopted original is still in the library', skills.exists('fx-scope-adopted'), true);
+  eq('the never-recorded original is still in the library', skills.exists('fx-scope-unrecorded'), true);
+  eq('the owned-but-not-authored skill is still in the library', skills.exists('fx-scope-owned-old'), true);
+  eq('the pinned loop skill is still in the library', skills.exists('fx-scope-pinned'), true);
+
+  // Archive is a MOVE: the directory is the same bytes one level over, and
+  // nothing was deleted anywhere.
+  const archivedDir = join(store.dirs.archive, 'skills', 'fx-scope-learned');
+  check('the archive holds the skill directory', existsSync(join(archivedDir, 'SKILL.md')), archivedDir);
+  eq('with the bytes it had before the move', readFileSync(join(archivedDir, 'SKILL.md'), 'utf8'), learnedBytes);
+  eq('and the live path no longer exists', existsSync(join(skills.learnedDir, 'fx-scope-learned')), false);
+  eq('the archived skill leaves the sidecar', managed.facts('fx-scope-learned'), null);
+  // Null-safe on purpose: if the mis-scoped curator archived the original, its
+  // record is released, and this assertion must REPORT that as a failure rather
+  // than crash the whole run on a missing record.
+  const adoptedAfterPass = managed.facts('fx-scope-adopted');
+  eq('the adopted original stays unowned after the pass', adoptedAfterPass === null ? 'record-gone' : adoptedAfterPass.owner, null);
+  eq('and the pass invents no record for the never-recorded skill', managed.facts('fx-scope-unrecorded'), null);
+  const again = curator.run({ dryRun: false, force: true });
+  sameList('a second pass has nothing left to archive', (again.moved || []).map((entry) => entry.name), []);
+
+  // The two report paths must not borrow the word "managed" for a record that
+  // holds adoption state only (Task 3's I4, re-checked after Task 6 stopped
+  // bookkeeping from claiming unadopted skills).
+  const status = String(await call(tools.learn, { action: 'status' }));
+  check('status counts managed by ownership, not by a record existing', status.includes('受管技能 4 个'), status.slice(0, 300));
+  check('and reports the adoption-only record separately', status.includes('另已采纳 1 个'), status.slice(0, 300));
+
+  const curatorStatus = String(await call(tools.learnCurator, { action: 'status' }));
+  check(
+    'curator status separates ownership from archive eligibility',
+    /受管技能 4 个/.test(curatorStatus) && /本循环创建 3 个/.test(curatorStatus),
+    curatorStatus.slice(0, 300),
+  );
+  check(
+    'and it marks an owned-but-not-authored skill instead of implying it can be archived',
+    /fx-scope-owned-old｜stale｜owned-not-authored/.test(curatorStatus),
+    curatorStatus.slice(0, 900),
+  );
+
+  const sidecarCheck = review.doctor({ customRoots: [] }).checks.find((entry) => entry.id === 'sidecar') || {};
+  const ownedPart = String(sidecarCheck.detail || '').split('；另有')[0];
+  check(
+    'the doctor names only loop-owned skills as managed',
+    /本插件创建的 4 个/.test(ownedPart) && ownedPart.includes('fx-scope-pinned') && !ownedPart.includes('fx-scope-adopted'),
+    sidecarCheck,
+  );
+  check(
+    'and lists the adoption-only record as adoption, not as management',
+    /只记着采纳状态/.test(String(sidecarCheck.detail)) && String(sidecarCheck.detail).includes('fx-scope-adopted'),
+    sidecarCheck,
+  );
+
+  // The first-pass hazard in the shape a real library has: a mass of old skills
+  // whose sidecar records say this plugin owns the FILE (what an upstream
+  // `managed.json` looks like after it touched a 243-skill library), plus
+  // unrecorded originals, and no usage history at all — so `loads` is 0
+  // everywhere and the `loads >= 3` lifeboat cannot fire. Exactly one skill in
+  // this library was authored by the loop, so exactly one may move.
+  const libHome = makeHome('curator-scope-library');
+  const lib = makeWorld(libHome);
+  const libAge = (name) => utimesSync(lib.skills.fileFor(name), new Date(LONG_AGO), new Date(LONG_AGO));
+  const libraryNames = [];
+  for (let index = 0; index < 10; index += 1) {
+    for (const [prefix, record] of [
+      ['owned', true],
+      ['plain', false],
+    ]) {
+      const skillName = `fx-lib-${prefix}-${index}`;
+      lib.skills.write(skillName, { description: `自测库：${skillName}`, body: '# library\n' });
+      if (record) lib.managed.claim(skillName, { kind: 'class', source: 'prefork' });
+      libAge(skillName);
+      libraryNames.push(skillName);
+    }
+  }
+  eq('the loop can create one skill in the library', lib.skills.create({ name: 'fx-lib-made', description: '本循环创建', body: '# made\n', language: 'zh', provenance: { source: 'learn' } }).ok, true);
+  libAge('fx-lib-made');
+  const libraryPass = lib.curator.run({ dryRun: false, force: true });
+  sameList('a 21-skill library loses exactly the one skill the loop created', (libraryPass.moved || []).map((entry) => entry.name), ['fx-lib-made']);
+  check(
+    'every pre-fork owned skill is still on disk',
+    libraryNames.filter((name) => name.includes('owned')).every((name) => lib.skills.exists(name)),
+  );
+  check(
+    'and every unrecorded original is still on disk',
+    libraryNames.filter((name) => name.includes('plain')).every((name) => lib.skills.exists(name)),
+  );
+  eq('and nothing in the library is still an archive candidate', lib.curator.snapshot().skills.some((entry) => entry.action === 'archive'), false);
 }
 
 // ============================================================ 9. tools
@@ -4133,7 +4323,7 @@ start('tools — the model-facing boundary');
   // because the gate is closed by design on a fresh home.
   const curatorRun = await call(tools.learnCurator, { action: 'run', force: true });
   check('curator run survives all the way to its report', /维护/.test(String(curatorRun)), curatorRun);
-  check('and the report carries the invariants it must obey', /只碰本插件管理的技能/.test(String(curatorRun)), curatorRun);
+  check('and the report carries the invariants it must obey', /只归档本循环自己创建的技能/.test(String(curatorRun)), curatorRun);
   check('the invariants are rendered as lines, not as a mangled value', !/\[object |trim is not a function/.test(String(curatorRun)), curatorRun);
   check('ledger recorded the decisions', store.readLedger().length > 0);
 
@@ -5502,7 +5692,9 @@ start('safety — the guards the mutation testing walked straight through');
   const later = Date.now() + 100 * 3600 * 1000;
   const plant = (name) => {
     cw.skills.write(name, { description: `自测用：${name}`, body: '## 规则\n\n- 先跑 `node --check` 再提交 <!-- r:aa -->\n' });
-    cw.managed.claim(name, { kind: 'class', source: 'test' });
+    // Loop-created on purpose: this case measures the pin and the keep-alive,
+    // not the archive scope (the `curator scope` section measures that).
+    cw.managed.claim(name, { kind: 'class', source: 'test', createdBy: 'learn' });
     const file = cw.skills.fileFor(name);
     utimesSync(file, new Date(longAgo), new Date(longAgo));
     return file;

@@ -13,7 +13,7 @@
 | 产出形态 | 普通 DSH 技能（`<DSH_HOME>/skills/<name>/SKILL.md`，深度 1），不是第二套注册表 |
 | 破坏性操作 | 先鉴权（`managed.json`）、后留痕（`ledger.jsonl`）、归档从不删除 |
 | 看得见的反馈 | 每个回合结束后，在回复下方留一行彩色回执，写清这个回合学到了什么 |
-| 自测 | `npm test` —— 宿主半边 29 节 1404 条断言，浏览器半边 494 条，零 npm 依赖（创建路径需要本机 `skillctl`，见「自测」） |
+| 自测 | `npm test` —— 宿主半边 30 节 1455 条断言，浏览器半边 494 条，零 npm 依赖（创建路径需要本机 `skillctl`，见「自测」） |
 
 ---
 
@@ -46,7 +46,7 @@
 3. `agent/turn-stopping` → 防抖 4 秒后跑一次 `runReview(session, {dryRun:false})`。它**只写候选**到 `pending.json`，并且只在窗口观测数 ≥ `review.triggerObservations`（默认 3）时才跑。回合边界只负责调度，绝不 await——自我改进不能拖慢用户的回合。
 4. 模型看 `learn action=pending`，自己决定要不要写：`learn_skill_manage create`（新技能）或 `learn action=note`（往四把伞里加一条规则）。两条路都过同一套门槛与同一套内容卫生。
 5. 命中 `tokenSimilarity ≥ 0.6` 的既有规则会被**强化**（记一次命中、进 lessons）而不是复制一条。
-6. curator 自带定时器（**每 10 分钟问一次是否到期**，那一次检查只读一个状态字段），只在**空闲且距上次维护够久**时把 `staleAfterDays`（14 天）以上的受管技能转成 `stale`、`archiveAfterDays`（30 天）以上的**移进归档目录**。被加载过 3 次以上的技能只标 `stale`、不自动归档——「有人还在用」比文件时间更可信。
+6. curator 自带定时器（**每 10 分钟问一次是否到期**，那一次检查只读一个状态字段），只在**空闲且距上次维护够久**时把 `staleAfterDays`（14 天）以上没动过的技能标成 `stale`，把 `archiveAfterDays`（30 天）以上、**且是本循环自己创建的（`createdBy=learn`）**技能**移进归档目录**。归档范围是作者身份，不是记录、也不是采纳：用户原创最多只被报告为陈旧，永不归档。被加载过 3 次以上的技能也只标 `stale`——「有人还在用」比文件时间更可信。
 
 ![replay](docs/shots/03-replay.png)
 
@@ -286,7 +286,7 @@ v0.2.3 之后有人把 16 个模块重读了一遍、自己跑了自测、在临
 - `ctx.tools.guard()` —— 关掉后门。技能库里的文件不再能被 `write` / `edit` 直接改：专属根整个是插件的，共享根**按技能名**判（共享根里还有别人的技能，一个拒绝 `<dshHome>/skills` 下一切路径的守卫，是在禁止别人改自己的文件）。路径比较是**词法归一化**的，所以 `…/learned/x/../../learned/x/SKILL.md` 这种爬出去再爬回来的写法照样拦得住。守卫在**探测之后**才挂——它要拿 `learnedDir` 做比较，而插件在那之前还不知道哪个根算数。
 - 队列提醒为什么不用 `agent.inject()`：`inject` 把消息放进收件箱但**不唤醒**智能体，所以它无法让模型在触发它的那个回合里动手；而它可以在队列被读取的那一刻再次触发——一个等着发生的循环。提示词段落每次都在同一个位置说同一件事，不会循环。
 
-自检现在 **29 节 1404 条断言**（浏览器半边 494 条）：新增 `host` 一节（守卫该拦的拦、不该拦的放行、`isInside` 的六条边界、队列为空时不产生一个字的提醒、钩子一个都挂不上时报出原因），`ledger` 一节（真实 hits 序列 `1,2,3,4,5`、轮转、有界读、`propose` 行确实变小），以及医生新增的 `host-hooks` 检查——**只有 `tools.guard` 挂了才算故障**：两段提示词是建议，而守卫是「技能只能经 `learn_skill_manage` 修改」这句话的凭据；没有它，那句话只是提示词里的说法。
+自检现在 **30 节 1455 条断言**（浏览器半边 494 条）：新增 `host` 一节（守卫该拦的拦、不该拦的放行、`isInside` 的六条边界、队列为空时不产生一个字的提醒、钩子一个都挂不上时报出原因），`ledger` 一节（真实 hits 序列 `1,2,3,4,5`、轮转、有界读、`propose` 行确实变小），以及医生新增的 `host-hooks` 检查——**只有 `tools.guard` 挂了才算故障**：两段提示词是建议，而守卫是「技能只能经 `learn_skill_manage` 修改」这句话的凭据；没有它，那句话只是提示词里的说法。
 
 ### v0.3.2：变异测试没抓住的那几个守卫
 
@@ -618,7 +618,7 @@ Hermes 的机制是：每轮结束后由**一个独立的后台审查 agent** �
 
 **四、上限不叫「软上限」。** 四处文案（`lib/review.js` 两处、`lib/tools.js` 一处、README 配置表）把它写成「软上限」，而闸门 `if (overBudget && source !== 'user-request')` 是**直接拒绝**。一个自称软的限额就是没人会去合并的限额。四处全部改口，并加了一条断言：**任何 `lib/*.js` 都不许再出现「软上限」**。
 
-**自检：29 节 1404 条断言**（浏览器半边 494 条），全绿。
+**自检：30 节 1455 条断言**（浏览器半边 494 条），全绿。
 
 ---
 
@@ -644,7 +644,7 @@ Hermes 的机制是：每轮结束后由**一个独立的后台审查 agent** �
 
 **八、回执看不见自动路径——这条故意没做。** 事实核对过：`learn` 的自动路径（审查 → 候选 → `source: 'user'` + `remember-request` 时直接落盘）**不产生任何工具调用**，而回执只折叠 `learn*` 的工具调用，所以它写下的规则在界面上是零行。宿主侧的 API 也核实过（`wire` 不是服务，而是 `ProjectionDefinition` 上的可选字段；`ctx.sessionProjections.register()` 是标准扩展点，树内约 20 个插件在用它；`ctx.on('session/event')` + `wire.view` 会把值推给浏览器半边，浏览器侧经 `projections.faceOf(key)` 读）。没有做，是因为**浏览器半边的消费者没法在没有重启的情况下验证**，而这个插件自己的纪律第一条就是「加一个键，必须同时加它的读者」——先发一个没有读者的生产者，正是它一路在抓的那个缺陷。所以这一版只**说实话**：回执反映的是模型**主动**调用的 `learn*`，自动路径写下的规则**不会**出现在回执里；想知道这个会话到底学没学到东西，看 `learn action=status` 的「本会话」行，或者 `learn action=doctor` 的 `host-hooks`。
 
-**自检：29 节 1404 条断言**（浏览器半边 494 条），全绿。
+**自检：30 节 1455 条断言**（浏览器半边 494 条），全绿。
 
 ---
 
@@ -665,7 +665,7 @@ Hermes 的机制是：每轮结束后由**一个独立的后台审查 agent** �
 
 现场验证（真实技能库、真实代码）：`1107/1200` 字符，四把伞全部出现，而且刚写进去的那条 PowerShell 规则就在 `tool-recovery` 的最上面——**写进去，下一次就读得到**，这个回路第一次在数据里闭上。
 
-**自检：29 节 1404 条断言**（浏览器半边 494 条），全绿。
+**自检：30 节 1455 条断言**（浏览器半边 494 条），全绿。
 
 ---
 
@@ -681,7 +681,7 @@ Hermes 的机制是：每轮结束后由**一个独立的后台审查 agent** �
 - **规则写入的一致性与预算一起进锁。** 去重、预算判断、构造正文、整文件替换现在处在同一把锁里，并按“加入这一条后的正文长度”判断上限；两个会话不能再同时从旧快照得出“可写”并制造双胞胎或越线。
 - **热重载不再留下幽灵钩子。** 技能根探测是异步的；插件如果在探测返回前已被卸载，旧实例以前仍会在 `.finally()` 里重新注册 context 与 guard。现在清理先标记 `disposed`，迟到的探测只结束自己，不碰替换实例。
 
-**自检：29 节 1404 条断言**（浏览器半边 494 条），全绿。
+**自检：30 节 1455 条断言**（浏览器半边 494 条），全绿。
 
 ---
 
@@ -893,8 +893,8 @@ learn action=doctor      # root / skills / host-root / legacy / budget / sidecar
 | `review.triggerObservations` | `3` | 窗口里有多少条观测才值得跑审查 |
 | `review.ruleBudget` | `24` | 一把伞的规则上限。到了之后新的自动写入会被**拒绝**，只有 `consolidate` 能腾位置；用户明确说「记住」的那一条是唯一例外 |
 | `review.similarity` | `0.6` | 去重/强化的相似度阈值 |
-| `curator.staleAfterDays` | `14` | 超过多少天没被加载 → `stale` |
-| `curator.archiveAfterDays` | `30` | 超过多少天没被加载 → 归档（移动，不是删） |
+| `curator.staleAfterDays` | `14` | 超过多少天没被加载 → 报 `stale`（只报告；用户原创最多走到这一步） |
+| `curator.archiveAfterDays` | `30` | 超过多少天没被加载 → 归档（移动，不是删）。**只对本循环创建的技能生效**（`createdBy=learn`）；用户原创、采纳过的原创、只有归属记录的技能都不会被归档——这条规则不可配置 |
 | `curator.minIdleHours` | `2` | 空闲门槛：会话活跃时不整理 |
 | `curator.intervalHours` | `24` | 两次维护的最小间隔 |
 | `curator.pinned` | `[]` | 被 pin 的技能跳过一切自动流转 |
@@ -911,7 +911,7 @@ learn action=doctor      # root / skills / host-root / legacy / budget / sidecar
 node scripts/selftest.mjs
 ```
 
-`scripts/selftest.mjs` 是**独立、零 npm 依赖**的纯断言脚本（`check(label, condition, extra)`，失败即 `process.exit(1)`），29 节：脱敏与注入筛查、写锁与状态、专属根与规则手术、**创建路径（深度 1、`skillctl lint` 决定性把关、fail closed）**、**提案（只为已采纳技能提 diff、按文本打补丁、基线变了拒写、lint 拒收回滚）**、**生产者（具名采纳技能只收 diff、未采纳只报候选、回路自建才直写、事务外取锁）**、**定位（点名任意已采纳技能：语法→存在→同意，未采纳只给候选，回执说实话）**、P0-1 回归与反捕获门槛、**真实对话里的假阳性回归**、观测窗口、**真实事件流与 callId 配对**、**用户自己的说法（不靠成语）**、**语言（英文对齐而不贬低中文）**、候选→确认→强化→合并→撤回、归属与销毁权、**采纳（逐个技能的授权，只写在 sidecar）**、curator 生命周期、工具边界、**探针（宿主说了算）**、**提供者契约（`validateCandidate` 不允许一行出错）**、迁移（看得见才搬 / 旧副本不能遮蔽新根）、常驻技能文件、**每个配置键都有读者**、账本（真实 hits 序列、轮转、有界读）、**宿主扩展点（守卫该拦的拦、提醒该静默时静默）**、**安全（变异测试没抓住的那几个守卫）**、真实签名解析。它**不碰真实的 `~/.dsh`**：每一节用 `<插件目录>/.selftest-home/<节名>` 做一次性的 DSH home。
+`scripts/selftest.mjs` 是**独立、零 npm 依赖**的纯断言脚本（`check(label, condition, extra)`，失败即 `process.exit(1)`），30 节：脱敏与注入筛查、写锁与状态、专属根与规则手术、**创建路径（深度 1、`skillctl lint` 决定性把关、fail closed）**、**提案（只为已采纳技能提 diff、按文本打补丁、基线变了拒写、lint 拒收回滚）**、**生产者（具名采纳技能只收 diff、未采纳只报候选、回路自建才直写、事务外取锁）**、**定位（点名任意已采纳技能：语法→存在→同意，未采纳只给候选，回执说实话）**、P0-1 回归与反捕获门槛、**真实对话里的假阳性回归**、观测窗口、**真实事件流与 callId 配对**、**用户自己的说法（不靠成语）**、**语言（英文对齐而不贬低中文）**、候选→确认→强化→合并→撤回、归属与销毁权、**采纳（逐个技能的授权，只写在 sidecar）**、curator 生命周期、**curator 归档范围（只归档 `createdBy=learn` 的技能，原创只报陈旧）**、工具边界、**探针（宿主说了算）**、**提供者契约（`validateCandidate` 不允许一行出错）**、迁移（看得见才搬 / 旧副本不能遮蔽新根）、常驻技能文件、**每个配置键都有读者**、账本（真实 hits 序列、轮转、有界读）、**宿主扩展点（守卫该拦的拦、提醒该静默时静默）**、**安全（变异测试没抓住的那几个守卫）**、真实签名解析。它**不碰真实的 `~/.dsh`**：每一节用 `<插件目录>/.selftest-home/<节名>` 做一次性的 DSH home。
 
 「创建路径」那一节会真的调用本机的 `skillctl lint --dir <临时技能目录>`（**不是 npm 依赖**，但这个二进制必须存在；默认路径 `/root/bin/skillctl`，可以用环境变量 `DSH_LEARN_SKILLCTL` 指到别处）。找不到它时创建路径会 fail closed（拒绝落地），自测里那条「the linter this host gates on exists」会失败——这是有意的：没有 lint 的创建不该算通过。
 
@@ -923,7 +923,7 @@ node scripts/selftest.mjs
 当前实际状态（fork 分支 `master`，Linux；`README-FORK.md` 记录了这条基线是怎么来的）：
 
 ```
-1403/1404 checks passed, 1 FAILED
+1454/1455 checks passed, 1 FAILED
 
   FAIL  host — …: case does not matter on a drive path
 494/494 checks passed
@@ -941,7 +941,7 @@ node scripts/selftest.mjs
 
 | 脚本 | 用途 |
 |---|---|
-| `scripts/selftest.mjs` | 宿主半边：29 节断言，`npm test` |
+| `scripts/selftest.mjs` | 宿主半边：30 节断言，`npm test` |
 | `scripts/client-check.mjs` | 浏览器半边：把 `lib/client.js` 塞进一个假的 `window.__ModuleLoader__`，驱动**真的** `match`/`start`/`update`/`buildLocationData`，再用假的 `jsx` 渲染**真的**组件。它证明的是**折叠逻辑**——哪次调用该留一行、哪次该去重、失败的调用是不是被涂成失败、什么都没发生的回合是不是什么都不发布。它**证明不了外观**：这里没有浏览器，模拟渲染器不能替代真的看一眼 |
 | `scripts/replay-session.mjs` | 把**真实会话重放**给插件：`node scripts/replay-session.mjs --latest 1`。会话文件是一串**逐次追加拼接的 zstd 帧**，`zstdDecompressSync` 只解得出第一帧——脚本按 magic `28 b5 2f fd` 逐帧解再拼。这是最有说服力的验收方式 |
 | `scripts/purge-noise.mjs` | 用**插件自己的** `review.gatesFor()` 重判队列里的每条候选（清理工具不该有自己的质量主张），并合并账本里重复的拒收行。默认 dry-run，`--apply` 才写 |
