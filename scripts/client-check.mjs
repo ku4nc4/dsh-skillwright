@@ -43,7 +43,7 @@ ok('the file registers exactly one module frame', frame !== null);
  * (`dsh-client-modules/src/client/system.ts:304,321`). A frame that registers any
  * other string loads without error and is then thrown away — the page reports
  * `loaded without registering "<package>"`, which is what happened live with
- * `id: 'dsh-learn'` in a package called `dsh-learn-fork`.
+ * `id: 'dsh-learn'` in a package called `dsh-skillwright`.
  *
  * So the expectation is read from package.json rather than written here. The old
  * line compared the source's literal to the same literal, which is a test that
@@ -1220,7 +1220,7 @@ const { PANEL_INVOCATIONS: hostInvocations } = await import(pathToFileURL(join(H
 
 // --- the two seats -------------------------------------------------------
 ok('the panel mounts one Remote contribution', mountCalls.length === 1, { calls: mountCalls.length });
-eq('under the package the host registered', mountCalls[0]?.package, 'dsh-learn-fork');
+eq('under the package the host registered', mountCalls[0]?.package, 'dsh-skillwright');
 eq('with the exported descriptor table', Array.isArray(mountCalls[0]?.descriptors) ? mountCalls[0].descriptors.length : -1, 5);
 ok('and the injected fiber waits for the wire namespace it provides',
   injectedNamespaces.includes('remote.learnPanel'), { injected: injectedNamespaces });

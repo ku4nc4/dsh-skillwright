@@ -1,7 +1,7 @@
 {
-  "name": "dsh-learn-fork",
-  "version": "0.3.13-fork.1",
-  "description": "Persistent learning for DSH: post-turn review turns a session's corrections, failures and fixes into reusable skills; an idle curator keeps the learned library healthy",
+  "name": "dsh-skillwright",
+  "version": "0.4.0",
+  "description": "A fork of dsh-learn: the learning loop creates new skills on its own authority but only proposes patches to existing ones, and a sidebar panel puts the adopt/approve decision in front of you.",
   "type": "module",
   "main": "lib/index.js",
   "exports": {
@@ -14,11 +14,11 @@
   },
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/xiex16070-jpg/dsh-learn.git"
+    "url": "git+https://github.com/ku4nc4/dsh-skillwright.git"
   },
-  "homepage": "https://github.com/xiex16070-jpg/dsh-learn#readme",
+  "homepage": "https://github.com/ku4nc4/dsh-skillwright#readme",
   "bugs": {
-    "url": "https://github.com/xiex16070-jpg/dsh-learn/issues"
+    "url": "https://github.com/ku4nc4/dsh-skillwright/issues"
   },
   "dsh": {
     "engines": {
@@ -34,6 +34,12 @@
         "@deepseek-ai/dsh-client-locale",
         "@deepseek-ai/dsh-client-ui-conversation"
       ]
+    },
+    "fork": {
+      "of": "dsh-learn",
+      "upstream": "https://github.com/xiex16070-jpg/dsh-learn",
+      "fromTag": "v0.3.13",
+      "note": "Upstream is MIT. This fork keeps the LICENSE verbatim and credits the upstream author in README.md."
     }
   },
   "icon": "icon.svg",
@@ -50,7 +56,8 @@
     "icon.svg",
     "README.md",
     "README-FORK.md",
-    "LICENSE"
+    "LICENSE",
+    "CHANGELOG-fork.md"
   ],
   "scripts": {
     "test": "node scripts/selftest.mjs && node scripts/client-check.mjs"
@@ -63,5 +70,9 @@
     "learning",
     "cordis"
   ],
-  "license": "MIT"
+  "license": "MIT",
+  "author": "ku4nc4",
+  "contributors": [
+    "xiex16070-jpg (upstream dsh-learn, https://github.com/xiex16070-jpg/dsh-learn)"
+  ]
 }

@@ -1,6 +1,6 @@
-# Bundle patch for the dsh-learn-fork plugin: inserts its loader row into the
+# Bundle patch for the dsh-skillwright plugin: inserts its loader row into the
 # profile roster. Applied as a profile bundle layer (the `dsh.bundle.patch`
 # manifest field).
 - insert:
-    - id: dsh-learn-fork
-      name: 'dsh-learn-fork'
+    - id: dsh-skillwright
+      name: 'dsh-skillwright'

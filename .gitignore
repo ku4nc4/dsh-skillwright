@@ -4,3 +4,10 @@
 
 # The package has no runtime dependencies by design. Keep it that way.
 node_modules/
+
+# Fork packaging — local backups and the preserved upstream README are not part of
+# the published package. They live on disk only.
+*.bak.*
+README.upstream.md.bak.*
+.selftest-home/
+.superpowers/

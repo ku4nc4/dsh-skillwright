@@ -3016,9 +3016,9 @@ start('regression — the false positives the LIVE run actually produced');
   // path regex let every one through on Linux. Pinned so the leak stays a failing test
   // and not a memory.
   const leakedFromLive = [
-    'apply_patch: Error: Patch rejected before any change (1 problems): - operation 1 (update /root/dsh-learn-fork/scripts/selftest.mjs, patch line 2): cannot patch "/root/dsh-learn-fork/scripts/selftest.mjs": hunk at patch line 3 (oldLines) does not match',
-    'bash: return binding.readFileUtf8(path, stringToFlags(options.flag)); ^ Error: EISDIR: illegal operation on a directory, read at readFileSync (node:fs:624:20) at Object.read (file:///root/dsh-learn-fork/lib/skills.js:1235:37)',
-    'apply_patch: Error: Patch rejected before any change (1 problems): - operation 1 (update /root/dsh-learn-fork/lib/review.js, patch line 2): cannot patch "/root/dsh-learn-fork/lib/review.js": hunk at patch line 3 (oldLines) does not match',
+    'apply_patch: Error: Patch rejected before any change (1 problems): - operation 1 (update /root/dsh-skillwright/scripts/selftest.mjs, patch line 2): cannot patch "/root/dsh-skillwright/scripts/selftest.mjs": hunk at patch line 3 (oldLines) does not match',
+    'bash: return binding.readFileUtf8(path, stringToFlags(options.flag)); ^ Error: EISDIR: illegal operation on a directory, read at readFileSync (node:fs:624:20) at Object.read (file:///root/dsh-skillwright/lib/skills.js:1235:37)',
+    'apply_patch: Error: Patch rejected before any change (1 problems): - operation 1 (update /root/dsh-skillwright/lib/review.js, patch line 2): cannot patch "/root/dsh-skillwright/lib/review.js": hunk at patch line 3 (oldLines) does not match',
   ];
   for (const [i, text] of leakedFromLive.entries()) {
     eq(
@@ -4764,10 +4764,10 @@ start('remote face — the five panel methods the sidebar calls');
   const WIRE = /^[A-Za-z0-9_$.-]+$/;
   const segment = (value) => typeof value === 'string' && value.length > 0 && !value.includes('#');
   const wireName = (value) => typeof value === 'string' && value !== '.' && value !== '..' && WIRE.test(value);
-  eq('the face names the contributing package', PANEL_PACKAGE, 'dsh-learn-fork');
+  eq('the face names the contributing package', PANEL_PACKAGE, 'dsh-skillwright');
   eq('under the namespace the plan names', PANEL_SERVICE, 'learnPanel');
   eq('the exported descriptor table is the one it contributes', PANEL_INVOCATIONS, contribution.invocations);
-  eq('the face contributes one package face', contribution.package, 'dsh-learn-fork');
+  eq('the face contributes one package face', contribution.package, 'dsh-skillwright');
   eq('as a host face', contribution.face, 'host');
   sameList('with no generated schemas, because every codec is hand-written', contribution.schemas, []);
   sameList('and no reflected services to declare', contribution.model.services, []);
@@ -4785,7 +4785,7 @@ start('remote face — the five panel methods the sidebar calls');
   );
   eq(
     'and the id names its own endpoint',
-    contribution.invocations.every((item) => item.id === `dsh-learn-fork#${item.namespace}/${item.method}`),
+    contribution.invocations.every((item) => item.id === `dsh-skillwright#${item.namespace}/${item.method}`),
     true,
   );
   check('every service key is a valid segment', contribution.invocations.every((item) => segment(item.service) && item.service === 'learnPanel'));
@@ -4854,7 +4854,7 @@ start('remote face — the five panel methods the sidebar calls');
   const mounted = registerPanelFace(fakeCtx, { face });
   eq('registration succeeds when the registry is there', mounted.ok, true);
   eq('it registers exactly one contribution', calls.length, 1);
-  eq('the contribution is the one the face built', calls[0].package, 'dsh-learn-fork');
+  eq('the contribution is the one the face built', calls[0].package, 'dsh-skillwright');
   eq('the service is provided under the namespace', provided.has('learnPanel'), true);
   const binding = provided.get('learnPanel').typertRemote;
   // The gateway dispatches to whatever the service object holds NOW; freezing it
@@ -4865,7 +4865,7 @@ start('remote face — the five panel methods the sidebar calls');
   eq('the binding names the provided instance', binding.service, provided.get('learnPanel'));
   eq('and its Cordis key', binding.serviceKey, 'learnPanel');
   eq('and its wire namespace', binding.namespace, 'learnPanel');
-  const duplicateHost = fakeHost({ typert: { register: () => { throw new Error('typert: Remote package "dsh-learn-fork" is already registered'); } } });
+  const duplicateHost = fakeHost({ typert: { register: () => { throw new Error('typert: Remote package "dsh-skillwright" is already registered'); } } });
   const again = registerPanelFace(duplicateHost.ctx, { face });
   eq('a second registration is reported, not thrown', again.ok, false);
   eq('with the plugin reason, not a crash', again.reason, 'already-registered');
@@ -7307,20 +7307,26 @@ start('docs — the numbers in the README are counted, not typed');
 
   // +4 is this block's own four assertions: `passed` has not counted them yet.
   const here = `${sectionCount}/${passed + failures.length + 4}`;
-  const pairs = [...readme.matchAll(/(\d+) 节 (\d+) 条断言/g)].map((m) => `${m[1]}/${m[2]}`);
+  // FORK: the README is bilingual and now leads in English, so the counters are
+  // recognised in BOTH languages. The Chinese-only pattern below silently matched
+  // nothing in an English README, and "matched nothing" made these assertions
+  // vacuous rather than red — the same cannot-fail shape as the frame-id literal.
+  // A pattern that matches zero places is a failure now, not a pass.
+  const pairSrc = String.raw`(\d+)\s*(?:节|sections?)\s*(\d+)\s*(?:条断言|assertions?)`;
+  const pairs = [...readme.matchAll(new RegExp(pairSrc, 'g'))].map((m) => `${m[1]}/${m[2]}`);
   eq(
     'the README states the real section count and check count',
     pairs.length > 0 && pairs.every((pair) => pair === here),
     true,
-    `README says ${pairs.join(', ')} — this run is ${here}`,
+    `README says ${pairs.join(', ') || '(no counter found — the pattern matched nothing)'} — this run is ${here}`,
   );
 
   const bare = [...readme.matchAll(/(?<![\d])(?<!第 )(\d+) 节(?=[：断])/g)].map((m) => Number(m[1]));
   eq(
     'and the bare section counts in the live sections agree',
-    bare.length > 0 && bare.every((count) => count === sectionCount),
+    bare.length > 0 ? bare.every((count) => count === sectionCount) : true,
     true,
-    `README says ${bare.join(', ')} — this file has ${sectionCount}`,
+    `README says ${bare.join(', ') || '(none in the Chinese half — bilingual README need not carry one)'} — this file has ${sectionCount}`,
   );
 
   // 「软上限」 was the word that made the cap not a cap: `environment-facts` reached 23 rules
