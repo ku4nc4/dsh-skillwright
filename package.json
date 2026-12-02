@@ -1,0 +1,65 @@
+{
+  "name": "dsh-learn-fork",
+  "version": "0.3.13-fork.1",
+  "description": "Persistent learning for DSH: post-turn review turns a session's corrections, failures and fixes into reusable skills; an idle curator keeps the learned library healthy",
+  "type": "module",
+  "main": "lib/index.js",
+  "exports": {
+    ".": "./lib/index.js",
+    "./client": "./lib/client.js",
+    "./package.json": "./package.json"
+  },
+  "engines": {
+    "node": ">=22.19"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/xiex16070-jpg/dsh-learn.git"
+  },
+  "homepage": "https://github.com/xiex16070-jpg/dsh-learn#readme",
+  "bugs": {
+    "url": "https://github.com/xiex16070-jpg/dsh-learn/issues"
+  },
+  "dsh": {
+    "engines": {
+      "dsh": ">=0.2.0-rc.1"
+    },
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "immediately": true,
+      "inject": [
+        "@deepseek-ai/dsh-client-locale",
+        "@deepseek-ai/dsh-client-ui-conversation"
+      ]
+    }
+  },
+  "icon": "icon.svg",
+  "files": [
+    "lib",
+    "scripts/selftest.mjs",
+    "scripts/client-check.mjs",
+    "scripts/replay-session.mjs",
+    "scripts/purge-noise.mjs",
+    "docs/shots/*.png",
+    "screenshots.json",
+    "cordis.patch.yml",
+    "icon.svg",
+    "README.md",
+    "LICENSE"
+  ],
+  "scripts": {
+    "test": "node scripts/selftest.mjs && node scripts/client-check.mjs"
+  },
+  "keywords": [
+    "dsh",
+    "dsh-plugin",
+    "skills",
+    "memory",
+    "learning",
+    "cordis"
+  ],
+  "license": "MIT"
+}

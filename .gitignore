@@ -1,0 +1,6 @@
+# Scratch home written by scripts/selftest.mjs (one throwaway DSH home per
+# section). It is inspection output, never part of the tree.
+.selftest-home/
+
+# The package has no runtime dependencies by design. Keep it that way.
+node_modules/
