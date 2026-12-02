@@ -35,7 +35,7 @@ import { DISCIPLINE_SECTION, RULE_EXCERPT_MAX_CHARS, createHostHooks, guardSkill
 import { migrateOwnSkills, optionalSkillsService, pickSurvivor, probeLearnedRoot } from '../lib/index.js';
 import { createManaged } from '../lib/managed.js';
 import { LEARNED_PROVIDER, LEARNED_RANK, createLearnedProvider, registerLearnedProvider } from '../lib/provider.js';
-import { SELF_REFERENCE_RE, classifyRoute, createReview, parseRuleLine, renderRule, RULE_BUDGET, RULE_BUDGET_CHARS, UMBRELLAS } from '../lib/review.js';
+import { SELF_REFERENCE_RE, classifyRoute, createProposals, createReview, parseRuleLine, renderRule, RULE_BUDGET, RULE_BUDGET_CHARS, UMBRELLAS } from '../lib/review.js';
 import {
   escapeBraces,
   findInjection,
@@ -43,7 +43,7 @@ import {
   screenSkillBody,
   screenStatement,
 } from '../lib/sanitize.js';
-import { SKILLCTL_PATH, buildSkillBody, createSkills, fitDescription, parseFrontmatter, slugify } from '../lib/skills.js';
+import { SKILLCTL_PATH, applyUnifiedDiff, buildSkillBody, createSkills, fitDescription, hashFile, makeUnifiedDiff, parseFrontmatter, slugify } from '../lib/skills.js';
 import { createStore, LEDGER_KEEP_ROTATED, LEDGER_ROTATE_BYTES, LESSONS_KEEP_ROTATED, LESSONS_ROTATE_BYTES, STATE_KEYS } from '../lib/storage.js';
 import { createTools } from '../lib/tools.js';
 import {
@@ -198,9 +198,13 @@ function makeHome(name) {
  * have to satisfy 24 times over (`review.ruleBudget`).
  */
 function makeWorld(home, overrides = {}) {
-  const config = normalizeConfig({ dshHome: home, ...overrides });
+  // `proposalClock` is a test seam for the expiry window, not a config knob, so
+  // it must not reach `normalizeConfig` (whose registry is asserted below).
+  const { proposalClock, ...rawConfig } = overrides;
+  const config = normalizeConfig({ dshHome: home, ...rawConfig });
   const store = createStore({ root: config.dataDir });
   const managed = createManaged({ store });
+  const proposals = createProposals({ store, managed, config, ...(proposalClock ? { clock: proposalClock } : {}) });
   const skills = createSkills({
     root: config.skillsRoot,
     legacyRoot: config.legacySkillsRoot,
@@ -208,14 +212,16 @@ function makeWorld(home, overrides = {}) {
     managed,
     languageFallback: config.language.fallback,
     ledger: (row) => store.appendLedger(row),
+    proposals,
+    backupRoot: store.backups,
   });
   const capture = new Capture(config);
   const curator = createCurator({ store, skills, managed, config, ledger: store });
   const logger = { info() {}, warn() {}, error() {} };
-  const review = createReview({ config, store, skills, managed, curator, logger, capture });
+  const review = createReview({ config, store, skills, managed, curator, logger, capture, proposals });
   const graph = createGraph({ config, store, skills, curator, managed, memoryRoot: null });
   const tools = createTools({ config, store, skills, managed, capture, review, curator, graph, logger });
-  return { home, config, store, managed, skills, capture, curator, review, graph, tools, logger };
+  return { home, config, store, managed, proposals, skills, capture, curator, review, graph, tools, logger };
 }
 
 /**
@@ -689,6 +695,280 @@ start('create path — depth-1 creation, gated by skillctl lint');
   const listed = skills.list().map((entry) => entry.name);
   check('the fixture copy is visible in the library root', listed.includes('fx-library-original'));
   check('and every created skill is visible beside it', ['fx-new-skill', 'fx-und-fallback', 'fx-und-evidence', 'fx-lang-mismatch', 'fx-long-skill'].every((name) => listed.includes(name)), listed);
+}
+
+// The fork's SECOND write path: an existing skill changes only through a
+// reviewable diff, applied as a TEXTUAL PATCH.
+//
+// Two failures this section exists to make impossible, both measured on the real
+// library rather than imagined: regenerating a whole body from parsed fields
+// drops frontmatter keys (242/243 skills carry `metadata:`, 186/243 carry
+// `disable-model-invocation: true`, and losing that flag alone would add 186
+// skills to an always-on catalogue that holds 64), and applying a stored diff
+// against a base that changed underneath it clobbers a hand edit. So the
+// assertions below are mostly about what the write did NOT touch, or about what
+// the apply refused to do.
+start('propose — adopted-only diffs applied as textual patches');
+{
+  const home = makeHome('propose');
+  const { skills, managed, store, proposals } = makeWorld(home);
+  const fixturePath = fileURLToPath(new URL('../test-fixtures/library/fx-library-original/SKILL.md', import.meta.url));
+  const fixtureText = readFileSync(fixturePath, 'utf8');
+
+  /** Install a copy of the fixture under a new name, with optional sibling files. */
+  const putSkill = (rootHome, name, extra = {}) => {
+    const dir = join(rootHome, 'skills', name);
+    mkdirSync(dir, { recursive: true });
+    const text = fixtureText.replace(/^name: fx-library-original$/m, `name: ${name}`);
+    writeFileSync(join(dir, 'SKILL.md'), text, 'utf8');
+    for (const [rel, content] of Object.entries(extra)) {
+      const target = join(dir, rel);
+      mkdirSync(dirname(target), { recursive: true });
+      writeFileSync(target, content, 'utf8');
+    }
+    return { dir, file: join(dir, 'SKILL.md'), text };
+  };
+  /** Append one rule bullet, which is what a proposal to this library looks like. */
+  const withRule = (text, rule) => `${text}${text.endsWith('\n') ? '' : '\n'}\n- ${rule}\n`;
+
+  // --- the diff format ----------------------------------------------------
+  // The generator and the applier are one format with two halves. A round trip
+  // alone would only prove they agree with each other, so a HAND-WRITTEN diff is
+  // applied too: the applier has to be a real patcher, not the generator's
+  // inverse.
+  const roundBefore = 'one\ntwo\nthree\n';
+  const roundAfter = 'one\ntwo point five\nthree\nfour\n';
+  const roundDiff = makeUnifiedDiff(roundBefore, roundAfter);
+  const roundApplied = applyUnifiedDiff(roundBefore, roundDiff);
+  eq('generate → apply reproduces the text', roundApplied.ok && roundApplied.text, roundAfter);
+  const handDiff = ['--- a/x', '+++ b/x', '@@ -1,3 +1,3 @@', ' one', '-two', '+TWO', ' three', ''].join('\n');
+  eq('a hand-written unified diff applies', applyUnifiedDiff(roundBefore, handDiff).text, 'one\nTWO\nthree\n');
+  eq('a context mismatch is refused instead of fuzzed', applyUnifiedDiff('other\n', handDiff).reason, 'diff-context-mismatch');
+  eq(
+    'untouched CRLF lines keep their own endings',
+    applyUnifiedDiff('a\r\nb\r\n', ['--- a', '+++ b', '@@ -1,2 +1,3 @@', ' a', ' b', '+c', ''].join('\n')).text,
+    'a\r\nb\r\nc\r\n',
+  );
+  eq(
+    'a file with no trailing newline keeps that property',
+    applyUnifiedDiff('a\nb', ['--- a', '+++ b', '@@ -1,2 +1,3 @@', ' a', ' b', '+c', '\\ No newline at end of file', ''].join('\n')).text,
+    'a\nb\nc',
+  );
+  // Both of these were real bugs found by property-testing the pair, and both
+  // are about the END of the file: deleting an unterminated last line must take
+  // the trailing newline with it, and "only the final newline differs" is still
+  // a change a patch has to be able to express.
+  const tailDelete = makeUnifiedDiff('a\nb\nc', 'a\nc');
+  eq('deleting an unterminated last line drops the new trailing newline', applyUnifiedDiff('a\nb\nc', tailDelete).text, 'a\nc');
+  const newlineOnly = makeUnifiedDiff('beta', 'beta\n');
+  check('a trailing-newline-only change is expressible', newlineOnly.length > 0, newlineOnly);
+  eq('and applies', applyUnifiedDiff('beta', newlineOnly).text, 'beta\n');
+  eq(
+    'an insertion at the top of a CRLF file uses CRLF',
+    applyUnifiedDiff('a\r\nb\r\n', ['--- a', '+++ b', '@@ -1,2 +1,3 @@', '+x', ' a', ' b', ''].join('\n')).text,
+    'x\r\na\r\nb\r\n',
+  );
+
+  // --- filing is adopted-only, and the refusal is honest ------------------
+  const base = putSkill(home, 'fx-propose-base');
+  const baseBefore = readFileSync(base.file, 'utf8');
+  const RULE = '先看 lint 再提交';
+  const baseAfter = withRule(baseBefore, RULE);
+  const baseDiff = makeUnifiedDiff(baseBefore, baseAfter);
+  const refusedAdd = proposals.add({ name: 'fx-propose-base', diff: baseDiff, baseHash: hashFile(base.file), rationale: '加一条规则' });
+  eq('a proposal for an unadopted skill is refused', refusedAdd.ok, false);
+  eq('with the documented reason', refusedAdd.reason, 'unadopted');
+  eq('and it is honestly a candidate, not an error', refusedAdd.candidate, true);
+  check('the refusal says what to do about it', /采纳/.test(String(refusedAdd.message)), refusedAdd.message);
+  eq('nothing was queued for it', proposals.list().length, 0);
+  eq('an illegal skill name is refused before anything else', proposals.add({ name: 'fx_bad_name', diff: baseDiff, baseHash: 'x'.repeat(64) }).reason, 'bad-name');
+
+  managed.setAdopted('fx-propose-base', true);
+  const filed = proposals.add({
+    name: 'fx-propose-base',
+    diff: baseDiff,
+    baseHash: hashFile(base.file),
+    rationale: '加一条规则：先看 lint 再提交',
+    evidence: ['sess-propose-1', 'sess-propose-1', 'sess-propose-2'],
+  });
+  eq('filing for an adopted skill succeeds', filed.ok, true);
+  check('and returns an id', typeof filed.id === 'string' && filed.id.length > 0, filed.id);
+  const record = proposals.get(filed.id);
+  eq('the record is pending', record.status, 'pending');
+  eq('the base hash is recorded', record.baseHash, hashFile(base.file));
+  eq('the rationale is carried', record.rationale, '加一条规则：先看 lint 再提交');
+  sameList('evidence is de-duplicated and bounded', record.evidence, ['sess-propose-1', 'sess-propose-2']);
+  eq('an unparseable diff is refused', proposals.add({ name: 'fx-propose-base', diff: 'not a diff at all', baseHash: hashFile(base.file) }).reason, 'invalid-diff');
+  eq('a missing base hash is refused', proposals.add({ name: 'fx-propose-base', diff: baseDiff, baseHash: 'nope' }).reason, 'bad-base-hash');
+  const duplicate = proposals.add({ name: 'fx-propose-base', diff: baseDiff, baseHash: hashFile(base.file), rationale: 'again' });
+  eq('the same patch against the same base is one proposal, not two', duplicate.duplicate, true);
+  eq('and it reuses the existing id', duplicate.id, filed.id);
+
+  // --- apply: the patch lands, everything it did not mention survives -----
+  const frontmatter = /^---\n[\s\S]*?\n---\n/.exec(baseBefore)[0];
+  const applied = skills.applyProposal({ id: filed.id });
+  eq('apply succeeds against an unchanged base', applied.ok, true);
+  eq('and reports the patched file', applied.path, base.file);
+  const appliedText = readFileSync(base.file, 'utf8');
+  eq('the file is exactly the patched text', appliedText, baseAfter);
+  check('the whole frontmatter block is byte-identical', appliedText.startsWith(frontmatter), appliedText.slice(0, 120));
+  check(
+    'metadata: survives unscathed',
+    /^metadata:\n {2}source: manual\n {2}verified: "2026-01-01"\n {2}tier: library$/m.test(appliedText),
+    appliedText.slice(0, 320),
+  );
+  check('disable-model-invocation: true survives unscathed', /^disable-model-invocation: true$/m.test(appliedText));
+  check('the appended rule is the only addition', appliedText.includes(`- ${RULE}`) && appliedText.startsWith(frontmatter));
+  eq('the proposal is marked applied', proposals.get(filed.id).status, 'applied');
+  eq('the applied hash is the file it wrote', proposals.get(filed.id).appliedHash, hashFile(base.file));
+  eq('the backup is reported', Boolean(applied.backup), true);
+  const backupDir = join(home, 'learn', 'backups', 'fx-propose-base');
+  const backupFiles = readdirSync(backupDir);
+  eq('exactly one backup was written under learn/backups/<name>/', backupFiles.length, 1);
+  eq('and it holds the pre-apply bytes', readFileSync(join(backupDir, backupFiles[0]), 'utf8'), baseBefore);
+  check(
+    'the apply is in the ledger with its backup',
+    store.readLedger().some((row) => row.action === 'proposal.apply' && row.proposalId === filed.id && row.skill === 'fx-propose-base' && row.backup === applied.backup),
+    store.readLedger().filter((row) => row.action === 'proposal.apply'),
+  );
+  eq('applying twice is refused', skills.applyProposal({ id: filed.id }).reason, 'already-applied');
+  eq('and the second attempt changed nothing', readFileSync(base.file, 'utf8'), appliedText);
+
+  // --- a changed base is refused, never clobbered -------------------------
+  const stale = putSkill(home, 'fx-propose-stale');
+  managed.setAdopted('fx-propose-stale', true);
+  const staleBefore = readFileSync(stale.file, 'utf8');
+  const staleFiled = proposals.add({ name: 'fx-propose-stale', diff: makeUnifiedDiff(staleBefore, withRule(staleBefore, '这条提案不该落地')), baseHash: hashFile(stale.file), rationale: 'r' });
+  eq('the stale case starts filed', staleFiled.ok, true);
+  const handEdited = `${staleBefore}\n手工加的一行。\n`;
+  writeFileSync(stale.file, handEdited, 'utf8');
+  const staleApply = skills.applyProposal({ id: staleFiled.id });
+  eq('applying against a changed base is refused', staleApply.ok, false);
+  eq('with the documented reason', staleApply.reason, 'stale');
+  eq('the intervening hand edit is untouched', readFileSync(stale.file, 'utf8'), handEdited);
+  eq('the proposal is marked stale', proposals.get(staleFiled.id).status, 'stale');
+  check('the refusal is ledgered', store.readLedger().some((row) => row.action === 'proposal.stale' && row.proposalId === staleFiled.id));
+  eq('a stale proposal is not re-tried', skills.applyProposal({ id: staleFiled.id }).reason, 'stale');
+
+  // --- a linter refusal restores the backup, siblings untouched -----------
+  const linted = putSkill(home, 'fx-propose-lint', { 'references/keep.md': '# keep\n', 'assets/keep.bin': 'asset-bytes\n' });
+  managed.setAdopted('fx-propose-lint', true);
+  const lintBefore = readFileSync(linted.file, 'utf8');
+  const lintFiled = proposals.add({
+    name: 'fx-propose-lint',
+    diff: makeUnifiedDiff(lintBefore, withRule(lintBefore, '详见 `references/does-not-exist.md`。')),
+    baseHash: hashFile(linted.file),
+    rationale: '指向一个不存在的引用文件，lint 必须拦住',
+  });
+  eq('the linter case starts filed', lintFiled.ok, true);
+  const lintApply = skills.applyProposal({ id: lintFiled.id });
+  eq('a patch the linter rejects is refused', lintApply.ok, false);
+  eq('with a lint reason, not a generic failure', lintApply.reason, 'lint-failed');
+  check('the linter line is reported', /pointer target missing/.test(String(lintApply.message)), lintApply.message);
+  eq('the file is restored to its pre-apply bytes', readFileSync(linted.file, 'utf8'), lintBefore);
+  eq('the rollback is reported as complete', lintApply.rolledBack, true);
+  eq('and the backup is still on disk', existsSync(lintApply.backup), true);
+  eq('a sibling references/ file is untouched', readFileSync(join(linted.dir, 'references', 'keep.md'), 'utf8'), '# keep\n');
+  eq('a sibling assets/ file is untouched', readFileSync(join(linted.dir, 'assets', 'keep.bin'), 'utf8'), 'asset-bytes\n');
+  sameList('apply added no files to the skill directory', readdirSync(linted.dir).sort(), ['SKILL.md', 'assets', 'references']);
+  eq('a rolled-back apply leaves the proposal pending, not applied', proposals.get(lintFiled.id).status, 'pending');
+
+  // --- the rule budget governs a generated body, not a patch --------------
+  const big = putSkill(home, 'fx-propose-big');
+  const bigPreamble = readFileSync(big.file, 'utf8');
+  const bigBefore = `${bigPreamble}\n${'这是一段很长的正文，用来把技能撑过伞的字符上限。\n'.repeat(400)}`;
+  writeFileSync(big.file, bigBefore, 'utf8');
+  managed.setAdopted('fx-propose-big', true);
+  check('the target really is past the umbrella character ceiling', bigBefore.length > RULE_BUDGET_CHARS, bigBefore.length);
+  const bigWanted = withRule(bigBefore, '追加到超长技能里的一条规则');
+  const bigApply = skills.applyProposal({
+    id: proposals.add({ name: 'fx-propose-big', diff: makeUnifiedDiff(bigBefore, bigWanted), baseHash: hashFile(big.file), rationale: '给超长技能追加一条' }).id,
+  });
+  eq('a patch to a skill past the rule budget still applies', bigApply.ok, true);
+  const bigApplied = readFileSync(big.file, 'utf8');
+  eq('the long body is patched, not truncated or refused', bigApplied, bigWanted);
+  check('and it is still past the ceiling afterwards', bigApplied.length > RULE_BUDGET_CHARS, bigApplied.length);
+
+  // --- consent is re-checked at write time --------------------------------
+  const withdrawn = putSkill(home, 'fx-propose-withdrawn');
+  managed.setAdopted('fx-propose-withdrawn', true);
+  const withdrawnBefore = readFileSync(withdrawn.file, 'utf8');
+  const withdrawnFiled = proposals.add({
+    name: 'fx-propose-withdrawn',
+    diff: makeUnifiedDiff(withdrawnBefore, withRule(withdrawnBefore, '撤回采纳后不该写入')),
+    baseHash: hashFile(withdrawn.file),
+    rationale: 'r',
+  });
+  eq('a proposal can be filed while the skill is adopted', withdrawnFiled.ok, true);
+  managed.setAdopted('fx-propose-withdrawn', false);
+  const withdrawnApply = skills.applyProposal({ id: withdrawnFiled.id });
+  eq('withdrawing adoption afterwards refuses the apply', withdrawnApply.ok, false);
+  eq('with the adoption reason', withdrawnApply.reason, 'unadopted');
+  eq('and nothing was written', readFileSync(withdrawn.file, 'utf8'), withdrawnBefore);
+
+  // --- reject is the other exit -------------------------------------------
+  eq('reject succeeds', proposals.reject(withdrawnFiled.id, { reason: '不再需要' }).ok, true);
+  eq('the record is rejected', proposals.get(withdrawnFiled.id).status, 'rejected');
+  eq('rejecting twice is a no-op', proposals.reject(withdrawnFiled.id).alreadyRejected, true);
+  eq('a rejected proposal is never applied', skills.applyProposal({ id: withdrawnFiled.id }).reason, 'rejected');
+  eq('an applied proposal cannot be rejected', proposals.reject(filed.id).ok, false);
+  eq('and it stays applied', proposals.get(filed.id).status, 'applied');
+
+  // --- retention: the cap drops the oldest UNCONFIRMED, never an applied one
+  const capHome = makeHome('propose-cap');
+  const capWorld = makeWorld(capHome);
+  const capSkill = putSkill(capHome, 'fx-cap');
+  capWorld.managed.setAdopted('fx-cap', true);
+  const capBase = readFileSync(capSkill.file, 'utf8');
+  const capIds = [];
+  let capFiledAll = true;
+  for (let i = 1; i <= 11; i += 1) {
+    const one = capWorld.proposals.add({ name: 'fx-cap', diff: makeUnifiedDiff(capBase, withRule(capBase, `第 ${i} 条提案`)), baseHash: hashFile(capSkill.file), rationale: `r${i}` });
+    if (!one.ok) capFiledAll = false;
+    capIds.push(one.id);
+  }
+  eq('eleven proposals all filed', capFiledAll, true);
+  eq('the unconfirmed queue is capped at review.queueCap', capWorld.proposals.list({ status: 'pending' }).length, capWorld.review.limits.queueCap);
+  eq('the OLDEST unconfirmed proposal was dropped', capWorld.proposals.get(capIds[0]), null);
+  check('the newest survived', Boolean(capWorld.proposals.get(capIds[10])), capWorld.proposals.get(capIds[10]));
+  check(
+    'the drop is in the ledger',
+    capWorld.store.readLedger().some((row) => row.action === 'proposal.drop' && row.proposalId === capIds[0]),
+    capWorld.store.readLedger().filter((row) => row.action === 'proposal.drop'),
+  );
+  // An APPROVED proposal is history, not a candidate: it must survive any
+  // number of later filings.
+  const keptApproved = capIds[1];
+  eq('one pending proposal is approved and applied', capWorld.skills.applyProposal({ id: keptApproved }).ok, true);
+  for (let i = 12; i <= 20; i += 1) {
+    const current = readFileSync(capSkill.file, 'utf8');
+    capWorld.proposals.add({ name: 'fx-cap', diff: makeUnifiedDiff(current, withRule(current, `第 ${i} 条提案`)), baseHash: hashFile(capSkill.file), rationale: `r${i}` });
+  }
+  eq('the applied proposal is never dropped by the cap', capWorld.proposals.get(keptApproved).status, 'applied');
+  eq('while the unconfirmed queue is still at its cap', capWorld.proposals.list({ status: 'pending' }).length, capWorld.review.limits.queueCap);
+
+  // --- retention: expiry is reported on read, never silently deleted ------
+  const expiryHome = makeHome('propose-expiry');
+  let nowMs = Date.parse('2026-12-02T00:00:00.000Z');
+  const expiryWorld = makeWorld(expiryHome, { proposalClock: () => nowMs });
+  const expiring = putSkill(expiryHome, 'fx-expiring');
+  expiryWorld.managed.setAdopted('fx-expiring', true);
+  const expiringBefore = readFileSync(expiring.file, 'utf8');
+  const expiringFiled = expiryWorld.proposals.add({
+    name: 'fx-expiring',
+    diff: makeUnifiedDiff(expiringBefore, withRule(expiringBefore, '过期之后不该被自动应用')),
+    baseHash: hashFile(expiring.file),
+    rationale: 'r',
+  });
+  eq('the expiry case starts filed and fresh', expiryWorld.proposals.get(expiringFiled.id).expired, false);
+  nowMs += 8 * 86_400_000;
+  const expiredRecord = expiryWorld.proposals.get(expiringFiled.id);
+  eq('past review.queueExpiryDays it reads as expired', expiredRecord.expired, true);
+  eq('but its status is still pending — expired is not a silent delete', expiredRecord.status, 'pending');
+  eq('and it is still listed', expiryWorld.proposals.list().length, 1);
+  eq('an expired proposal is not applied silently', expiryWorld.skills.applyProposal({ id: expiringFiled.id }).reason, 'expired');
+  eq('and the file is untouched', readFileSync(expiring.file, 'utf8'), expiringBefore);
+  eq('an explicit allowExpired applies it deliberately', expiryWorld.skills.applyProposal({ id: expiringFiled.id, allowExpired: true }).ok, true);
 }
 
 // ============================================================ 4. text
@@ -2543,6 +2823,39 @@ start('tools — the model-facing boundary');
   eq('create succeeds', created.ok, true);
   eq('ownership recorded on create', managed.isManaged('created-by-tool'), true);
   check('the file exists on disk', skills.exists('created-by-tool'));
+  // The tool's create path runs the SAME funnel as every other create. Before
+  // this, it called `skills.write()`, so a body the funnel rejects landed with a
+  // record that was owned but not adopted and not created-by-learn — unproposable
+  // and unarchivable, i.e. dead bookkeeping. Both halves are pinned here.
+  eq('a tool create records consent through the funnel', managed.isAdopted('created-by-tool'), true);
+  eq('and authorship', managed.createdBy('created-by-tool'), 'learn');
+  const rejectedBody = await call(tools.skillManage, {
+    action: 'create',
+    name: 'tool-funnel-rejects',
+    description: '正文指向不存在的引用文件',
+    body: '# x\n\n- 详见 `references/does-not-exist.md`。\n',
+  });
+  eq('a body the funnel rejects is refused through the tool', rejectedBody.ok, false);
+  eq('and nothing landed', skills.exists('tool-funnel-rejects'), false);
+  eq('and no half-created record was invented', managed.facts('tool-funnel-rejects'), null);
+  const carried = await call(tools.skillManage, {
+    action: 'create',
+    name: 'tool-frontmatter',
+    description: '带上触发条件与规则',
+    whenToUse: '当构建失败时',
+    rule: '先看语法再看行为',
+    summary: '做 A',
+  });
+  eq('a tool create still succeeds', carried.ok, true);
+  const carriedText = readFileSync(carried.file, 'utf8');
+  check('whenToUse is carried as learn-when', /^learn-when: 当构建失败时$/m.test(carriedText), carriedText.slice(0, 320));
+  check('rule is carried as learn-rule', /^learn-rule: 先看语法再看行为$/m.test(carriedText), carriedText.slice(0, 320));
+  check('and the machine convention block is still emitted', /^metadata:\n {2}source: learn$/m.test(carriedText), carriedText.slice(0, 320));
+  check(
+    'the create ledger row comes from the funnel, with createdBy',
+    store.readLedger().some((row) => row.action === 'skill.create' && row.skill === 'tool-frontmatter' && row.createdBy === 'learn'),
+    store.readLedger().filter((row) => row.action === 'skill.create'),
+  );
 
   const read = await call(tools.skillManage, { action: 'read', name: 'created-by-tool' });
   eq('read returns the body', read.ok, true);
