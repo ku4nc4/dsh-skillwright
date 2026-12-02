@@ -23,6 +23,7 @@
 
 import { execFileSync } from 'node:child_process';
 import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, readlinkSync, renameSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
+import { homedir } from 'node:os';
 import { basename, dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -31,7 +32,7 @@ import { CONFIG_SHAPE, normalizeConfig } from '../lib/config.js';
 import { createCurator } from '../lib/curator.js';
 import { makeExtractor } from '../lib/extract.js';
 import { createGraph } from '../lib/graph.js';
-import { DISCIPLINE_SECTION, GUARD_EXEMPT_ROOT_FILES, GUARD_EXEMPT_SKILL_DIRS, RULE_EXCERPT_MAX_CHARS, createHostHooks, guardSkillWrites, isInside, normalizePath, queueNudge, ruleExcerpt } from '../lib/host.js';
+import { DISCIPLINE_SECTION, GUARD_EXEMPT_SKILL_DIRS, GUARD_ROOT_WORKFLOW_FILES, RULE_EXCERPT_MAX_CHARS, createHostHooks, guardSkillWrites, isInside, normalizePath, queueNudge, ruleExcerpt } from '../lib/host.js';
 import { migrateOwnSkills, optionalSkillsService, pickSurvivor, probeLearnedRoot } from '../lib/index.js';
 import { createManaged } from '../lib/managed.js';
 import { LEARNED_PROVIDER, LEARNED_RANK, createLearnedProvider, registerLearnedProvider } from '../lib/provider.js';
@@ -4981,9 +4982,82 @@ start('host — the guard refuses the wrong door and the nudge stays quiet when 
     'a relative skill write with no session workspace is not guessed at',
     allows('write', { file_path: join('skills', 'x', 'SKILL.md') }),
   );
-  // The exemption list is EXACT, pinned by value: a future edit that adds a
-  // convenient fifth entry has to change this assertion and say why.
-  sameList('exactly two root files are exempt', [...GUARD_EXEMPT_ROOT_FILES], ['_inbox.md', '_curator_state.json']);
+  // ---- three spellings the host accepts and a raw-string guard does not ----
+  // The host expands `~` (`dsh-fs-local`'s expandHomePrefix, every ctx.fs tool
+  // goes through it) and, on POSIX, collapses a run of leading slashes (Node's
+  // own resolver does). A guard comparing raw strings sees `<cwd>/~/…` and a
+  // UNC root — neither matches a skill root — while the host writes the real
+  // file. `$DSH_HOME` is documented as `~/.dsh` on this machine, so the first
+  // spelling is one a model will reach for.
+  const tildeSkills = { learnedDir: join(homedir(), '.dsh', 'skills'), legacyRoot: null };
+  const tildeDenies = (name, args) => guardSkillWrites({ name, arguments: args }, { skills: tildeSkills });
+  check(
+    'a ~-prefixed write is expanded like the host and refused',
+    typeof tildeDenies('write', { file_path: '~/.dsh/skills/fx/SKILL.md' }) === 'string',
+  );
+  check(
+    'a ~-prefixed edit is expanded too',
+    typeof tildeDenies('edit', { file_path: '~/.dsh/skills/fx/SKILL.md' }) === 'string',
+  );
+  check(
+    'a ~-prefixed apply_patch target is expanded too',
+    typeof tildeDenies('apply_patch', {
+      input: patchBody('*** Update File: ~/.dsh/skills/fx/SKILL.md', '@@', '-a', '+b'),
+    }) === 'string',
+  );
+  check('~user stays literal, as the host leaves it', tildeDenies('write', { file_path: '~someone/skills/fx/SKILL.md' }) === undefined);
+  // `//<abs>` is ONE leading slash to the host on POSIX, so it names the real
+  // file and must be denied; on Windows it is a UNC share and NOT the file, so
+  // the honest answer there is "allow".
+  const slashSpelling = (name, args) =>
+    process.platform === 'win32' ? allows(name, args) : typeof denies(name, args) === 'string';
+  const doubleSlashSkill = `//${learned.replace(/^\/+/, '')}/x/SKILL.md`;
+  const tripleSlashSkill = `///${learned.replace(/^\/+/, '')}/x/SKILL.md`;
+  check('a leading double slash follows the platform, not a UNC assumption', slashSpelling('write', { file_path: doubleSlashSkill }));
+  check('and the same for edit', slashSpelling('edit', { file_path: doubleSlashSkill }));
+  check(
+    'and for apply_patch, which resolves its targets the same way',
+    slashSpelling('apply_patch', { input: patchBody(`*** Add File: ${doubleSlashSkill}`, '+# x') }),
+  );
+  check('a triple slash is the same door', slashSpelling('write', { file_path: tripleSlashSkill }));
+  // The host trims before it looks for a patch header outside an update block
+  // (`dsh-fs-patch` uses `trim(line.text)`), so an indented marker is a real
+  // operation — and a column-0 parser missed exactly those.
+  check(
+    'an INDENTED apply_patch delete header is a real delete and is refused',
+    typeof denies('apply_patch', { input: patchBody(`  *** Delete File: ${join(learned, 'x', 'SKILL.md')}`) }) === 'string',
+  );
+  check(
+    'a tab-indented update after an add is still a header',
+    typeof denies('apply_patch', {
+      input: patchBody(
+        `*** Add File: ${join(home, 'innocent.txt')}`,
+        '+ok',
+        `\t*** Update File: ${join(learned, 'x', 'SKILL.md')}`,
+        '@@',
+        '-a',
+        '+b',
+      ),
+    }) === 'string',
+  );
+  // The control: the expansion and trimming must not swallow ordinary paths.
+  check(
+    'the control: a ~-free relative path still resolves and is allowed',
+    guardSkillWrites(
+      {
+        name: 'write',
+        arguments: { file_path: join('notes', 'draft.md') },
+        agent: { session: { header: { cwd: home } } },
+      },
+      { skills, managed },
+    ) === undefined,
+  );
+  // `_inbox.md` and `_curator_state.json` are allowed BY SHAPE (a file directly
+  // under the root is not `<root>/<name>/SKILL.md`), so the rule has no branch
+  // for them; the list is pinned by value so the documented exemption set cannot
+  // drift, and the behavioural assertions above fail if a widening ever starts
+  // blocking the mandated inbox.
+  sameList('exactly two workflow files are documented as root-level', [...GUARD_ROOT_WORKFLOW_FILES], ['_inbox.md', '_curator_state.json']);
   sameList('exactly two skill subdirectories are exempt', [...GUARD_EXEMPT_SKILL_DIRS], ['references', 'assets']);
   // One root: `learned` IS the library (Task 4 removed `learned/`), so every
   // `skills/<name>/SKILL.md` is denied whether or not this plugin wrote it —
@@ -4999,8 +5073,16 @@ start('host — the guard refuses the wrong door and the nudge stays quiet when 
   eq('a parent is outside', isInside(dirname(learned), learned), false);
   eq('empty arguments are outside everything', isInside('', learned), false);
   eq('drive normalisation does not invent a second colon', normalizePath('C:\\skills\\learned'), 'C:/skills/learned');
-  eq('UNC normalisation preserves the network root', normalizePath('\\\\Server\\Share\\skills'), '//Server/Share/skills');
-  eq('UNC path comparison is case-insensitive on Windows', isInside('\\\\server\\share\\skills\\x', '\\\\SERVER\\SHARE\\skills'), true);
+  eq(
+    'UNC normalisation preserves the network root on Windows and collapses it on POSIX',
+    normalizePath('\\\\Server\\Share\\skills'),
+    process.platform === 'win32' ? '//Server/Share/skills' : '/Server/Share/skills',
+  );
+  eq(
+    'UNC path comparison is case-insensitive on Windows',
+    isInside('\\\\server\\share\\skills\\x', '\\\\SERVER\\SHARE\\skills'),
+    process.platform === 'win32',
+  );
 
   // The nudge: silent when there is nothing to say, and it must name the fp —
   // an instruction to run `restore-pending fp=<...>` with no fp in sight is a
@@ -5045,6 +5127,9 @@ start('host — the guard refuses the wrong door and the nudge stays quiet when 
         };
       }
       if (name === 'tools') return { guard: (guard) => { guards.push(guard); return () => disposed.push('guard'); } };
+      // The host's own answer for "where do relative paths resolve", which is
+      // what the guard must use ahead of the session header.
+      if (name === 'workingDirectory') return { get: () => home };
       return undefined;
     },
   };
@@ -5070,8 +5155,21 @@ start('host — the guard refuses the wrong door and the nudge stays quiet when 
   pending.push({ fp: 'brace-test', umbrella: 'tool-recovery', statement: '先检查 `{{unknown}}` 再继续' });
   check('dynamic context neutralises unknown prompt variables', !contexts[0].text().includes('{{'), contexts[0].text());
   check(
-    'the live guard receives managed ownership for shared-root skills',
+    'the live guard still refuses a shared-root skill file',
     typeof guards[0]({ name: 'write', arguments: { file_path: join(flat, 'mine', 'SKILL.md') } }) === 'string',
+  );
+  // Relative paths go through `ctx.workingDirectory`, not `session.header.cwd`:
+  // a Host move (worktree, subagent) updates the projection and leaves the
+  // header on the ORIGINAL project, so reading the header would resolve the same
+  // relative spelling somewhere else. The header here points away from the
+  // library on purpose — only the service can make this deny.
+  check(
+    'the live guard resolves relative paths through the working-directory service',
+    typeof guards[0]({
+      name: 'write',
+      arguments: { file_path: join('skills', 'x', 'SKILL.md') },
+      agent: { session: { header: { cwd: '/somewhere/declared/elsewhere' } } },
+    }) === 'string',
   );
 
   // ------------------------------- the excerpt that makes it a loop
