@@ -2029,6 +2029,82 @@ start('managed — ownership and destruction authority');
   eq('and preserves a kind it was not told again', managed.facts('owned-skill').kind, 'class');
 }
 
+// ============================================================ 7b. adoption
+
+start('adoption — per-skill consent in the sidecar, never in SKILL.md');
+{
+  const home = makeHome('adoption');
+  const { config, managed, skills } = makeWorld(home);
+
+  eq('an unknown skill is not adopted', managed.isAdopted('never-seen'), false);
+  eq('and reports no creator', managed.createdBy('never-seen'), null);
+  sameList('the adopt list starts empty', managed.allAdopted(), []);
+
+  // The case adoption exists for: a skill the owner wrote, which the loop must
+  // not touch until the owner says so.
+  skills.write('hand-written', { description: 'a skill the owner wrote', body: '# mine\n' });
+  const skillFile = skills.fileFor('hand-written');
+  const original = readFileSync(skillFile, 'utf8');
+
+  eq('setAdopted reports the state it stored', managed.setAdopted('hand-written', true), true);
+  eq('the skill is adopted', managed.isAdopted('hand-written'), true);
+  sameList('and appears on the adopt list', managed.allAdopted(), ['hand-written']);
+  check(
+    'adoption records when it happened',
+    typeof managed.facts('hand-written').adoptedAt === 'string' && managed.facts('hand-written').adoptedAt.length > 0,
+    managed.facts('hand-written'),
+  );
+  // Adoption is consent to be proposed to, not ownership of the file: the two
+  // axes must stay independent or adopting a skill would make it archivable.
+  eq('an adopted skill is not thereby owned', managed.isManaged('hand-written'), false);
+  eq('so it still cannot be destroyed', managed.canDestroy('hand-written').ok, false);
+  eq('and it is still not a skill the loop created', managed.createdBy('hand-written'), null);
+  eq('setAdopted writes nothing into SKILL.md', readFileSync(skillFile, 'utf8'), original);
+
+  // Consent is persisted, not held in memory.
+  const reloaded = createManaged({ store: createStore({ root: config.dataDir }) });
+  eq('the value survives a reload from disk', reloaded.isAdopted('hand-written'), true);
+  sameList('and so does the list', reloaded.allAdopted(), ['hand-written']);
+
+  // Any later write path rewrites the record; it must not erase consent.
+  managed.claim('hand-written', { kind: 'imported' });
+  eq('re-claiming preserves adoption', managed.isAdopted('hand-written'), true);
+
+  eq('setAdopted(false) reports false', managed.setAdopted('hand-written', false), false);
+  eq('the skill is unadopted', managed.isAdopted('hand-written'), false);
+  eq('and the timestamp is cleared', managed.facts('hand-written').adoptedAt, null);
+  sameList('and it leaves the adopt list', managed.allAdopted(), []);
+
+  // One switch per skill, not one global switch.
+  managed.setAdopted('beta', true);
+  managed.setAdopted('alpha', true);
+  sameList('the adopt list is per skill and ordered', managed.allAdopted(), ['alpha', 'beta']);
+  eq('adopting one skill says nothing about another', managed.isAdopted('gamma'), false);
+
+  // Authorship is the other axis, and only a caller may state it.
+  managed.claim('fx-made', { kind: 'learned', createdBy: 'learn' });
+  eq('a caller may record that the loop created a skill', managed.createdBy('fx-made'), 'learn');
+  managed.claim('fx-made', { rules: 1 });
+  eq('and a later claim does not lose it', managed.createdBy('fx-made'), 'learn');
+  eq('claiming a skill never grants adoption', managed.isAdopted('fx-made'), false);
+  eq('nor infers a creator from a record merely existing', managed.createdBy('beta'), null);
+
+  // Records written before this fork have neither field. Reading one must not
+  // throw, and it must fail closed: unadopted, no creator.
+  const sidecar = JSON.parse(readFileSync(managed.file, 'utf8'));
+  sidecar.skills['old-skill'] = { owner: 'dsh-learn', created: '2025-01-01T00:00:00.000Z', updated: '2025-01-02T00:00:00.000Z' };
+  // v0.1.0's migration wrote `adopted: true` to mean “we proved this old file is
+  // ours”. Ownership is `owner`; a bare flag with no `adoptedAt` never was the
+  // owner's consent, so it grants the loop nothing (the spec bans auto-adoption).
+  sidecar.skills['legacy-umbrella'] = { owner: 'dsh-learn', adopted: true };
+  writeFileSync(managed.file, JSON.stringify(sidecar, null, 2));
+  managed.invalidate();
+  eq('a pre-fork record reads as unadopted', managed.isAdopted('old-skill'), false);
+  eq('and reports no creator', managed.createdBy('old-skill'), null);
+  eq('a legacy ownership flag is not adoption', managed.isAdopted('legacy-umbrella'), false);
+  sameList('the adopt list holds only what setAdopted set', managed.allAdopted(), ['alpha', 'beta']);
+}
+
 // ============================================================ 8. curator
 
 start('curator — one idle basis, seed-first-tick, archive-only');
