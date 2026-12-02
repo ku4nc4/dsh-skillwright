@@ -1,6 +1,6 @@
 {
   "name": "dsh-skillwright",
-  "version": "0.4.0",
+  "version": "0.5.0",
   "description": "A fork of dsh-learn: the learning loop creates new skills on its own authority but only proposes patches to existing ones, and a sidebar panel puts the adopt/approve decision in front of you.",
   "type": "module",
   "main": "lib/index.js",

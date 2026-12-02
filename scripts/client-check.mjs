@@ -1221,7 +1221,7 @@ const { PANEL_INVOCATIONS: hostInvocations } = await import(pathToFileURL(join(H
 // --- the two seats -------------------------------------------------------
 ok('the panel mounts one Remote contribution', mountCalls.length === 1, { calls: mountCalls.length });
 eq('under the package the host registered', mountCalls[0]?.package, 'dsh-skillwright');
-eq('with the exported descriptor table', Array.isArray(mountCalls[0]?.descriptors) ? mountCalls[0].descriptors.length : -1, 5);
+eq('with the exported descriptor table', Array.isArray(mountCalls[0]?.descriptors) ? mountCalls[0].descriptors.length : -1, 6);
 ok('and the injected fiber waits for the wire namespace it provides',
   injectedNamespaces.includes('remote.learnPanel'), { injected: injectedNamespaces });
 ok('both panel seats were injected', injectedSeats.includes('main') && injectedSeats.includes('sidebar.panellist'),
@@ -1241,7 +1241,7 @@ ok('the mount disposer was taken as a fiber effect',
 
 // --- the client's copy of the wire table ---------------------------------
 const clientTable = plugin.PANEL_INVOCATIONS;
-ok('the client half carries its own copy of the descriptor table', Array.isArray(clientTable) && clientTable.length === 5);
+ok('the client half carries its own copy of the descriptor table', Array.isArray(clientTable) && clientTable.length === 6);
 const normalize = (value) => {
   if (Array.isArray(value)) return value.map(normalize);
   if (value !== null && typeof value === 'object') {
@@ -2051,6 +2051,69 @@ function markersOf(tree, name) {
 // a proposal button. With the real `onAdopt` that turns an Approve click into
 // `setAdopted('approve:p1', null)` — a consent write where an approval was asked for.
 //
+// --- the two consent switches on a row ------------------------------------
+// Adoption and auto-learn are separate decisions, and the UI must keep them
+// separate: the dangerous one is inert until the safe one is granted, and it
+// says why rather than failing when clicked.
+{
+  const findToggle = (tree, attr) => {
+    let found = null;
+    const walk = (node) => {
+      if (found !== null || node === null || typeof node !== 'object') return;
+      if (Array.isArray(node)) { node.forEach(walk); return; }
+      if (node.props && node.props[attr] !== undefined) { found = node; return; }
+      for (const value of Object.values(node.props ?? {})) walk(value);
+    };
+    walk(tree);
+    return found;
+  };
+  const baseRow = {
+    name: 'sw-row', description: 'a skill', adopted: false, autoLearn: false,
+    managed: false, archivable: false, protected: false, owner: null, createdBy: null,
+    adoptedAt: null, lastWrite: null, pending: 0, proposals: [],
+  };
+  const render = (row, handlers = {}) => expand(plugin.PanelSkillRow({
+    row,
+    t: makeT2('en'),
+    open: false,
+    busy: null,
+    onAdopt: handlers.onAdopt ?? (() => {}),
+    onAutoLearn: handlers.onAutoLearn ?? (() => {}),
+    onApprove: () => {},
+    onReject: () => {},
+    onOpen: () => {},
+  }));
+
+  const unadopted = render(baseRow);
+  const autoToggle = findToggle(unadopted, 'data-learn-autolearn-toggle');
+  ok('an unadopted row still renders the auto-learn switch', autoToggle !== null);
+  eq('and it is disabled, because auto-learn widens adoption', autoToggle?.props?.disabled, true);
+  eq('and it reads off', autoToggle?.props?.checked, false);
+
+  const adopted = render({ ...baseRow, adopted: true, autoLearn: false });
+  const adoptedToggle = findToggle(adopted, 'data-learn-autolearn-toggle');
+  eq('an adopted row can toggle auto-learn', adoptedToggle?.props?.disabled, false);
+  eq('and it is still off until asked for', adoptedToggle?.props?.checked, false);
+
+  const onRow = render({ ...baseRow, adopted: true, autoLearn: true });
+  const onToggle = findToggle(onRow, 'data-learn-autolearn-toggle');
+  eq('an auto-learn row reads on', onToggle?.props?.checked, true);
+
+  // A host that answers out of order must not produce a live auto-learn on a
+  // row that says it is not adopted: the component gates on `adopted`, not on
+  // whatever `autoLearn` claims.
+  const contradictory = render({ ...baseRow, adopted: false, autoLearn: true });
+  const contradictoryToggle = findToggle(contradictory, 'data-learn-autolearn-toggle');
+  eq('a contradictory row is treated as not adopted', contradictoryToggle?.props?.disabled, true);
+  eq('and does not show auto-learn as on', contradictoryToggle?.props?.checked, false);
+
+  // Clicking reaches the handler with the OPPOSITE of the current state.
+  const seen = [];
+  const clickable = render({ ...baseRow, adopted: true, autoLearn: false }, { onAutoLearn: (name, wanted) => seen.push([name, wanted]) });
+  findToggle(clickable, 'data-learn-autolearn-toggle')?.props?.onChange?.();
+  eq('toggling asks for the opposite state', JSON.stringify(seen), JSON.stringify([['sw-row', true]]));
+}
+
 // This renders `PanelSkillRow` DIRECTLY (not `PanelBody` with stubs), clicks the card's
 // buttons through the real component tree, and asserts which handler they reach.
 {
@@ -2362,7 +2425,10 @@ for (const key of PANEL_COPY_KEYS) {
 }
 eq('every key the renderer asks for is in the copy list',
   Object.keys(plugin.DICTS.zh).filter((key) => !PANEL_COPY_KEYS.includes(key)).sort().join(','),
-  'action.refreshing,detail.approving,detail.rejectReason,detail.rejecting,list.count,row.toggle');
+  // The unlisted keys are the ones read through `t()` on a path the copy list does
+  // not walk (transient notices and the auto-learn switches). Listed explicitly so
+  // a new key has to be added here deliberately rather than appearing unannounced.
+  'action.refreshing,detail.approving,detail.rejectReason,detail.rejecting,list.count,notice.autoLearnOff,notice.autoLearnOn,row.autoLearn,row.autoLearnHint,row.autoLearnLabel,row.autoLearnNeedsAdopt,row.autoLearnToggle,row.toggle');
 eq('and the copy list names no key the dictionaries lack',
   PANEL_COPY_KEYS.filter((key) => plugin.DICTS.zh[key] === undefined).join(','), '');
 ok('no panel copy is a bare key name', Object.values(plugin.DICTS.en).every((value) => value.trim() !== '' && !/^[a-z]+\.[a-zA-Z.]+$/.test(value)));

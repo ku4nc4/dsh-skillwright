@@ -38,6 +38,7 @@ import { DISCIPLINE_SECTION, GUARD_EXEMPT_SKILL_DIRS, GUARD_ROOT_WORKFLOW_FILES,
 import { migrateOwnSkills, optionalSkillsService, pickSurvivor, probeLearnedRoot } from '../lib/index.js';
 import { createManaged } from '../lib/managed.js';
 import { LEARNED_PROVIDER, LEARNED_RANK, createLearnedProvider, registerLearnedProvider } from '../lib/provider.js';
+import { reviewPrompt, assertCacheSafeRequest, parseReviewAnswer, resolveReviewModel } from '../lib/reviewer.js';
 import { SELF_REFERENCE_RE, classifyRoute, targetBySubject, createProposals, createReview, parseRuleLine, renderRule, RULE_BUDGET, RULE_BUDGET_CHARS, UMBRELLAS } from '../lib/review.js';
 import {
   MAX_RULE_LINE_CHARS,
@@ -4823,11 +4824,15 @@ start('remote face — the five panel methods the sidebar calls');
   eq('as a host face', contribution.face, 'host');
   sameList('with no generated schemas, because every codec is hand-written', contribution.schemas, []);
   sameList('and no reflected services to declare', contribution.model.services, []);
-  eq('five endpoints, exactly as the plan names them', contribution.invocations.length, 5);
+  // Six: the second consent switch (`setAutoLearn`) joined the five the plan named.
+  // Auto-learn is a WIDER permission than adoption, so it is its own endpoint rather
+  // than a mode of `setAdopted` — a UI that conflated them would take the dangerous
+  // decision the moment someone meant the safe one.
+  eq('six endpoints, exactly as the plan names them', contribution.invocations.length, 6);
   sameList(
     'the endpoints are the panel surface',
     contribution.invocations.map((item) => `${item.namespace}/${item.method}`),
-    ['learnPanel/list', 'learnPanel/setAdopted', 'learnPanel/listProposals', 'learnPanel/approveProposal', 'learnPanel/rejectProposal'],
+    ['learnPanel/list', 'learnPanel/setAdopted', 'learnPanel/setAutoLearn', 'learnPanel/listProposals', 'learnPanel/approveProposal', 'learnPanel/rejectProposal'],
   );
   check('every invocation id is non-empty', contribution.invocations.every((item) => typeof item.id === 'string' && item.id.length > 0));
   eq(
@@ -7351,6 +7356,73 @@ start('repair — real signatures parse');
 }
 
 // ============================================================ docs
+
+start('reviewer — the cache contract, and the second consent switch');
+{
+  // THE CACHE CONTRACT. `@deepseek-ai/dsh-llm` ships no cache of its own; the
+  // provider's PREFIX cache is the only one there is, and it hits only when the
+  // request's leading bytes match the session's. Every rule below is a way to
+  // silently pay for a full read, so each one is asserted rather than trusted.
+  const ask = reviewPrompt({ loadedSkills: ['mc-approval-generation'], maxProposals: 3 });
+  const history = [{ role: 'system', content: 'sys' }, { role: 'user', content: 'do work' }];
+  const good = { provider: 'p', model: 'm', messages: [...history, { role: 'user', content: ask }] };
+  eq('an ask-appended request is cache-safe', assertCacheSafeRequest(good, history.length, ask), true);
+  for (const [label, bad] of [
+    ['a prepended system prompt', { ...good, system: 'You are a reviewer.' }],
+    ['supplied tools', { ...good, tools: [] }],
+    ['supplied toolHistory', { ...good, toolHistory: {} }],
+    ['the ask inserted before the history', { provider: 'p', model: 'm', messages: [{ role: 'user', content: ask }, ...history, { role: 'user', content: 'x' }] }],
+    ['an extra appended message', { provider: 'p', model: 'm', messages: [...history, { role: 'user', content: ask }, { role: 'user', content: 'y' }] }],
+  ]) {
+    let threw = false;
+    try {
+      assertCacheSafeRequest(bad, history.length, ask);
+    } catch {
+      threw = true;
+    }
+    eq(`the cache contract refuses ${label}`, threw, true);
+  }
+  // The ask's own text must be the last thing said, and it must say what it is.
+  check('the ask names the loaded skills so the model patches the right one', ask.includes('mc-approval-generation'));
+  check('the ask allows "nothing to change" as an answer', ask.includes('{"changes":[]}'));
+  check('the ask asks for backticked concrete objects', ask.includes('backticks'));
+
+  // Parsing: a fenced or chatty answer is still an answer; refusing it would throw
+  // away a paid call over formatting.
+  eq('fenced JSON parses', parseReviewAnswer('```json\n{"changes":[{"skill":"a","rule":"Do `x`.","evidence":"t"}]}\n```').changes.length, 1);
+  eq('chatty JSON parses', parseReviewAnswer('Sure: {"changes":[{"skill":"a","rule":"Do `x`."}]} done').changes.length, 1);
+  eq('an empty answer is not an error, it is no changes', parseReviewAnswer('{"changes":[]}').ok, true);
+  eq('garbage yields no changes rather than throwing', parseReviewAnswer('no json here').changes.length, 0);
+  eq('an entry with no skill is dropped', parseReviewAnswer('{"changes":[{"rule":"x"}]}').changes.length, 0);
+  eq('an entry with no rule is dropped', parseReviewAnswer('{"changes":[{"skill":"a"}]}').changes.length, 0);
+
+  // Which model spends the money: transparent by default, overridable by config.
+  eq(
+    'the default spends the session model',
+    resolveReviewModel('session', { provider: 'command-code', model: 'deepseek/deepseek-v4.1-flash' }).model,
+    'deepseek/deepseek-v4.1-flash',
+  );
+  eq('and says so', resolveReviewModel('session', { provider: 'command-code', model: 'm' }).source, 'session');
+  eq('a configured override is honoured', resolveReviewModel('other/cheap', null).provider, 'other');
+  eq('and is labelled as an override, not as the session', resolveReviewModel('other/cheap', null).source, 'config');
+  eq('a malformed override is refused rather than guessed', resolveReviewModel('not-a-model', null).ok, false);
+  eq('no session model and no override is refused', resolveReviewModel('session', null).reason, 'no-session-model');
+
+  // THE SECOND CONSENT SWITCH. Auto-learn is strictly stronger than adoption, and
+  // the pair must never be able to disagree.
+  const alHome = makeHome('autolearn');
+  const alStore = createStore({ root: join(alHome, 'learn', 'data') });
+  const alManaged = createManaged({ store: alStore });
+  eq('auto-learn cannot be granted without adoption', alManaged.setAutoLearn('fx-al', true), false);
+  eq('and the predicate agrees', alManaged.isAutoLearn('fx-al'), false);
+  alManaged.setAdopted('fx-al', true);
+  eq('after adoption it can be granted', alManaged.setAutoLearn('fx-al', true), true);
+  eq('and reads back true', alManaged.isAutoLearn('fx-al'), true);
+  eq('and appears in the auto-learn list', alManaged.allAutoLearn().includes('fx-al'), true);
+  alManaged.setAdopted('fx-al', false);
+  eq('withdrawing adoption withdraws auto-learn', alManaged.isAutoLearn('fx-al'), false);
+  eq('so the two can never disagree', alManaged.allAutoLearn().includes('fx-al'), false);
+}
 
 start('docs — the numbers in the README are counted, not typed');
 

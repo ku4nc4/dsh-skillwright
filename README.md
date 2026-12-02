@@ -33,17 +33,56 @@ it hands you the patch.
 
 ## What it actually does
 
-After a turn, the loop reads the session's own event feed — no extra model calls — and turns
-corrections, failures and fixes into **candidate lessons**. Each candidate is judged against
-written criteria and carries the reason it passed or was refused. A confirmed lesson becomes
-an ordinary DSH skill under `<DSH_HOME>/skills/<name>/SKILL.md`.
+**Capture is free; the review is one cached call.** Every turn is read from the session's own
+event feed with no model call at all — that is where corrections, failures and fixes become
+**candidate lessons**, each carrying the reason it passed or was refused. Separately, every
+`retrospect.everyIterations` tool rounds (10 by default), the **session's own model** reviews
+what that session used and whether any of it fell short.
+
+That second pass is the honest correction to how this plugin used to work. It originally
+judged with regexes alone, and on 2026-12-02 it filed a rule asserting that
+`learn_skill_manage update` refuses skills the plugin did not create — false, and found only
+because a human tested it. A matcher cannot judge whether a skill's guidance was adequate.
+A reader can. So the reader decides now, and the cost is made explicit below.
+
+### What the review costs, and why it should be cheap
+
+`@deepseek-ai/dsh-llm` ships no cache of its own — the README says so: *"No retry execution,
+caching, or rate limiting ships in this service."* The cache that matters is the **provider's
+prefix cache**, and it hits only when this request's leading bytes match the session's own.
+
+So the review is built to match, and the contract is enforced in code before every request
+(`lib/reviewer.js`, asserted in `scripts/selftest.mjs`):
+
+- the session's derived history, **unmodified and in order** — the same bytes the loop sent;
+- the review ask **appended last**, never prepended and never as a system message — anything
+  at the front would diverge at token 0 and invalidate the whole prefix;
+- no `system`, `tools` or `toolHistory` — each changes the request head.
+
+A request that breaks any of the three is **refused before it is sent**, rather than quietly
+billing a full read. `retrospect.model` defaults to `session` (the same model that just did the
+work, so the same tokenizer and the same cache); set it to `provider/model` to use a cheaper
+reviewer, and the choice is recorded in the ledger.
+
+**Honest limit:** the cache is the provider's, not ours. A cold provider cache, a model
+override, or a provider that does not implement prefix caching means this pass costs a real
+read. That is why it is off by default.
 
 Five tools: `learn`, `learn_review`, `learn_curator`, `learn_skill_manage`, `learn_skills`.
-A sidebar panel lists every skill with an **adopt** toggle and shows pending proposals as
-diffs with Approve / Reject.
+`learn_review action=session` runs the review on demand.
 
-**Zero extra model calls.** The judgement is deterministic (rules and gates), not a background
-agent. The driver is your explicit decision.
+### Two switches per skill
+
+A sidebar panel lists every skill and shows pending proposals as diffs.
+
+| switch | meaning | default |
+|---|---|---|
+| **adopt** | the loop may file *proposals* against this skill | off |
+| **auto-learn** | the loop may *apply* its own proposals to this skill without asking | off |
+
+They are deliberately separate endpoints, and auto-learn **cannot be granted without adoption**;
+withdrawing adoption withdraws auto-learn with it. Granting "suggest changes" must never
+silently grant "change things".
 
 ## Install
 
@@ -69,11 +108,11 @@ Verified on a real library of 247 skills. The numbers below are counted by the t
 typed by hand.
 
 ```
-31 sections 1682 assertions
-1681/1682 checks passed, 1 FAILED
+32 sections 1718 assertions
+1717/1718 checks passed, 1 FAILED
 ```
 
-- `npm test` — **31 sections, 1672 assertions** on the host half, **843 assertions** on the
+- `npm test` — **32 sections, 1718 assertions** on the host half, **852 assertions** on the
   browser half.
 - The one failure is an assertion about Windows drive-letter paths. It fails identically on
   pristine upstream and cannot pass on Linux. It is environmental, and it is left failing
@@ -140,12 +179,50 @@ The full fork rationale, every mechanism, and the review findings behind them ar
 
 ### 它做什么
 
-每个回合结束后，回路读取会话自己的事件流——**不额外调用模型**——把纠正、失败与修法蒸成
-**候选教训**。每条候选都过一遍写死的门槛，并带着「通过/被拒」的理由。确认之后才变成普通的
-DSH 技能，落在 `<DSH_HOME>/skills/<名字>/SKILL.md`。
+**捕获免费，审查是一次命中缓存的模型调用。** 每个回合都只读会话自己的事件流，**不调用模型**——
+纠正、失败与修法在这里变成**候选教训**，每条都带着「通过/被拒」的理由。另外，每
+`retrospect.everyIterations` 个工具回合（默认 10），由**会话自己的模型**事后看一遍：这次会话用了
+哪些技能，其中有没有哪里不够用。
+
+第二段是对旧做法的诚实修正。它原本只用正则判断，结果在 2026-12-02 写进了一条假规则——说
+`learn_skill_manage update` 会拒绝非本插件创建的技能。那条是错的，而且只有人去测才会发现。
+匹配器判断不了「这个技能的指导够不够用」，读者可以。所以现在由读者判断，代价下面说清楚。
+
+### 这次审查要花多少，为什么应该很便宜
+
+`@deepseek-ai/dsh-llm` 自己没有缓存，它的 README 写得很明白：*"No retry execution, caching, or
+rate limiting ships in this service."* 真正起作用的是**供应商的前缀缓存**，而它只在本次请求的
+开头字节与会话自身完全一致时才命中。
+
+所以这次审查是照着命中去构造的，而且这条契约在每次请求前由代码强制（`lib/reviewer.js`，
+并在 `scripts/selftest.mjs` 里断言）：
+
+- 会话派生出的历史，**原样、按序**——与回路刚发出去的是同一批字节；
+- 审查指令**追加在最末尾**，绝不前置、绝不做成 system 消息——放在开头就会从第 0 个 token 起分叉，
+  整个前缀缓存作废；
+- 不带 `system`、`tools`、`toolHistory`——这三样任何一个改变请求头部。
+
+违反任意一条的请求会在**发出前被拒绝**，而不是悄悄按全量读计费。`retrospect.model` 默认 `session`
+（就用刚才干活的模型，分词器和缓存都一样）；想要更便宜的审查模型就写 `provider/model`，这个选择会
+记进账本。
+
+**如实说明：** 缓存是供应商的，不是我们的。缓存冷、换了模型、或供应商不实现前缀缓存，这一次就是
+实打实的全量读。这也是它默认关闭的原因。
 
 五个工具：`learn`、`learn_review`、`learn_curator`、`learn_skill_manage`、`learn_skills`。
-侧边栏面板列出每个技能，带**采纳**开关，并把待批提案显示成 diff 与「批准/拒绝」。
+`learn_review action=session` 可以立刻手动跑一次审查。
+
+### 每个技能两个开关
+
+侧边栏面板列出每个技能，并把待批提案显示成 diff。
+
+| 开关 | 含义 | 默认 |
+|---|---|---|
+| **采纳（adopt）** | 允许回路对这个技能**提提案** | 关 |
+| **自动学习（auto-learn）** | 允许回路不问你就把提案**应用**到这个技能 | 关 |
+
+两者是不同的端点，而且自动学习**必须先采纳**；取消采纳会连带取消自动学习。给出「可以建议」
+绝不能顺手给出「可以改」。
 
 ### 安装
 
@@ -161,7 +238,7 @@ dsh plugin --profile web add github:ku4nc4/dsh-skillwright
 ### 哪些能信，哪些不能
 
 在 247 个技能的真实库上验证过，下面的数字由自测数出来，不是手写的：宿主断言
-**1671/1672**、浏览器断言 **843/843**。唯一失败的那条是 Windows 盘符路径断言，在原生上游上
+**1717/1718**、浏览器断言 **852/852**。唯一失败的那条是 Windows 盘符路径断言，在原生上游上
 同样失败、在 Linux 上不可能通过——属于环境问题，且**故意留着不删**：删掉它就会盖住同一段里
 下一个真实的失败。
 

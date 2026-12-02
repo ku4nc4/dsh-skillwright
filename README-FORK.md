@@ -380,6 +380,13 @@ reader (the `config` section of the suite asserts it). The ones that change beha
 | `review.similarity` | `0.6` | Token similarity above which a statement reinforces an existing rule instead of adding one. |
 | `review.queueCap` | `10` | Unconfirmed proposals held before the oldest is dropped (recorded in the ledger). |
 | `review.queueExpiryDays` | `7` | Days an `auto-*` candidate seen exactly once stays worth a reminder. |
+| `retrospect.enabled` | `false` | The model-judged session review. Off by default: it spends a model call. |
+| `retrospect.everyIterations` | `10` | **Tool iterations** between reviews — not turns. `0` disables the automatic pass. |
+| `retrospect.model` | `'session'` | `'session'` uses the session's own provider/model; `provider/model` overrides it (recorded in the ledger). |
+| `retrospect.maxProposals` | `3` | Changes one review may return. |
+| `retrospect.maxSkills` | `8` | Used skills listed in the review prompt as a hint. |
+| `retrospect.keepRuns` | `20` | Review verdicts kept in `reviews.json` for the panel and `learn action=status`. |
+| `consent.autoLearnEnabled` | `false` | Global default for auto-learn. The per-skill toggle is what actually grants it. |
 | `curator.staleAfterDays` | `14` | Days of no writes before a skill is reported **stale** (reported, not touched). |
 | `curator.archiveAfterDays` | `30` | Days before a skill **this loop created** is archived. Gated on `createdBy === 'learn'`. |
 | `curator.minIdleHours` | `2` | Hours of user inactivity required before the automatic pass runs. |
