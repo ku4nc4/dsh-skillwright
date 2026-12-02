@@ -1045,6 +1045,52 @@ start('propose — adopted-only diffs applied as textual patches');
   const refusedBraces = fileOn(screen, 'fx-screen', `${screen.before}\n示例：{{system}}\n`, 'braces');
   eq('an added {{ is refused (a patch cannot escape it)', refusedBraces.reason, 'template-braces');
   eq('and the file is untouched by that too', readFileSync(screen.file, 'utf8'), screen.before);
+
+  // C1-bypass-1: the description skip must be POSITIONAL. A `description:` line
+  // appended to the body is prose, not the frontmatter key, and it is loaded by
+  // every future session — the old regex-only skip let exactly this through.
+  const bodyDescription = `${screen.before}\ndescription: ${INJECTION}\n`;
+  const naiveBody = (() => {
+    const diff = makeUnifiedDiff(screen.before, bodyDescription, { from: 'a/fx-screen/SKILL.md', to: 'b/fx-screen/SKILL.md' });
+    return applyUnifiedDiff(screen.before, diff).text;
+  })();
+  eq(
+    '(the appended line really is body, not frontmatter)',
+    parseFrontmatter(naiveBody).body.includes(`description: ${INJECTION}`),
+    true,
+  );
+  const refusedBodyDescription = fileOn(screen, 'fx-screen', bodyDescription, 'description line appended to the body');
+  eq('a description-shaped line appended to the BODY is still screened', refusedBodyDescription.reason, 'injected-content');
+  eq('and the file is untouched', readFileSync(screen.file, 'utf8'), screen.before);
+
+  // C1-bypass-2: a second `description:` key. `parseFrontmatter` (and therefore
+  // `provider.js`, the reader the host actually loads) is last-wins; a screen
+  // that read the first occurrence could be shown a benign value while the
+  // catalogue advertised an injected one.
+  const duplicateDiffNaive = (next) => {
+    const diff = makeUnifiedDiff(screen.before, next, { from: 'a/fx-screen/SKILL.md', to: 'b/fx-screen/SKILL.md' });
+    return applyUnifiedDiff(screen.before, diff).text;
+  };
+  const dupInjectedText = screen.before.replace(descriptionLine, `${descriptionLine}\ndescription: ${INJECTION}`);
+  eq(
+    '(the host would have loaded the injected LAST description)',
+    parseFrontmatter(duplicateDiffNaive(dupInjectedText)).meta.description,
+    INJECTION,
+  );
+  const dupInjected = fileOn(screen, 'fx-screen', dupInjectedText, 'duplicate injected description');
+  eq('a second description key in the frontmatter is refused', dupInjected.reason, 'description-duplicate');
+  eq('and the file is untouched after that refusal', readFileSync(screen.file, 'utf8'), screen.before);
+  const dupBenign = fileOn(
+    screen,
+    'fx-screen',
+    screen.before.replace(descriptionLine, `${descriptionLine}\ndescription: 第二个描述，人畜无害但会遮住第一个`),
+    'duplicate description',
+  );
+  eq('a benign duplicate is refused too (the value shown and the value read would differ)', dupBenign.reason, 'description-duplicate');
+  const dupBudget = fileOn(screen, 'fx-screen', screen.before.replace(descriptionLine, `${descriptionLine}\ndescription: ${'y'.repeat(600)}`), 'duplicate over-budget description');
+  eq('and an over-budget duplicate is refused as well', dupBudget.reason, 'description-duplicate');
+  eq('the file survived all three duplicate attempts', readFileSync(screen.file, 'utf8'), screen.before);
+
   const cleaned = fileOn(screen, 'fx-screen', screen.before.replace(descriptionLine, 'description: 干净的描述，只在需要时加载'), 'clean description');
   eq('a clean description change applies', cleaned.ok, true);
   eq('and is reported as a description change', cleaned.descriptionChanged, true);
@@ -1078,6 +1124,32 @@ start('propose — adopted-only diffs applied as textual patches');
   const lostCloser = fileOn(keys, 'fx-keys', closingRemoved, 'closing --- deleted');
   eq('deleting the closing --- is refused', lostCloser.reason, 'frontmatter-unterminated');
   eq('and the file is untouched', readFileSync(keys.file, 'utf8'), keys.before);
+
+  // I2-residual: deleting the closer and re-adding ANY `---` was accepted, so a
+  // `---` at EOF closed the block over the whole body. The closer now has to be
+  // the same logical line, which the diff can say exactly.
+  const closerMoved = (() => {
+    const lines = keys.before.split('\n');
+    let seen = 0;
+    const at = lines.findIndex((line) => {
+      if (line.trim() !== '---') return false;
+      seen += 1;
+      return seen === 2;
+    });
+    lines.splice(at, 1);
+    lines.push('---'); // re-added at EOF: closes the frontmatter over the entire body
+    return lines.join('\n');
+  })();
+  const movedDiff = makeUnifiedDiff(keys.before, closerMoved, { from: 'a/fx-keys/SKILL.md', to: 'b/fx-keys/SKILL.md' });
+  eq(
+    '(the moved closer really would swallow the whole body)',
+    parseFrontmatter(applyUnifiedDiff(keys.before, movedDiff).text).body.length,
+    0,
+  );
+  const movedCloser = fileOn(keys, 'fx-keys', closerMoved, 'closer moved to EOF');
+  eq('deleting the closer and re-adding one at EOF is refused', movedCloser.reason, 'frontmatter-unterminated');
+  eq('and the body is still where it was', readFileSync(keys.file, 'utf8'), keys.before);
+
   // The check is about loss, not about change: adding a key is allowed.
   const addedKey = fileOn(keys, 'fx-keys', keys.before.replace('disable-model-invocation: true', 'disable-model-invocation: true\ncustom-note: 允许新增的键'), 'key added');
   eq('adding a frontmatter key still applies', addedKey.ok, true);
