@@ -5112,6 +5112,7 @@ start('host — the guard refuses the wrong door and the nudge stays quiet when 
   const contexts = [];
   const guards = [];
   const pending = [];
+  let workingDirectorySession = null;
   const fakeCtx = {
     get(name) {
       if (name === 'systemPrompt') {
@@ -5128,8 +5129,17 @@ start('host — the guard refuses the wrong door and the nudge stays quiet when 
       }
       if (name === 'tools') return { guard: (guard) => { guards.push(guard); return () => disposed.push('guard'); } };
       // The host's own answer for "where do relative paths resolve", which is
-      // what the guard must use ahead of the session header.
-      if (name === 'workingDirectory') return { get: () => home };
+      // what the guard must use ahead of the session header. The argument is
+      // recorded so the assertion can prove the SESSION was passed through,
+      // not a constant that happens to answer right.
+      if (name === 'workingDirectory') {
+        return {
+          get(session) {
+            workingDirectorySession = session;
+            return home;
+          },
+        };
+      }
       return undefined;
     },
   };
@@ -5155,7 +5165,7 @@ start('host — the guard refuses the wrong door and the nudge stays quiet when 
   pending.push({ fp: 'brace-test', umbrella: 'tool-recovery', statement: '先检查 `{{unknown}}` 再继续' });
   check('dynamic context neutralises unknown prompt variables', !contexts[0].text().includes('{{'), contexts[0].text());
   check(
-    'the live guard still refuses a shared-root skill file',
+    'the live guard refuses a skill file in the library root',
     typeof guards[0]({ name: 'write', arguments: { file_path: join(flat, 'mine', 'SKILL.md') } }) === 'string',
   );
   // Relative paths go through `ctx.workingDirectory`, not `session.header.cwd`:
@@ -5163,14 +5173,13 @@ start('host — the guard refuses the wrong door and the nudge stays quiet when 
   // header on the ORIGINAL project, so reading the header would resolve the same
   // relative spelling somewhere else. The header here points away from the
   // library on purpose — only the service can make this deny.
+  const liveSession = { header: { cwd: '/somewhere/declared/elsewhere' } };
   check(
     'the live guard resolves relative paths through the working-directory service',
-    typeof guards[0]({
-      name: 'write',
-      arguments: { file_path: join('skills', 'x', 'SKILL.md') },
-      agent: { session: { header: { cwd: '/somewhere/declared/elsewhere' } } },
-    }) === 'string',
+    typeof guards[0]({ name: 'write', arguments: { file_path: join('skills', 'x', 'SKILL.md') }, agent: { session: liveSession } }) ===
+      'string',
   );
+  check('and asks the service about THIS session, not about nothing', workingDirectorySession === liveSession);
 
   // ------------------------------- the excerpt that makes it a loop
   //
