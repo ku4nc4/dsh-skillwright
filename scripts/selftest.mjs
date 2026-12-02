@@ -1169,23 +1169,55 @@ start('language — English parity without demoting Chinese');
       true,
     );
   }
-  // The two alternatives this task ADDED, each on a sentence nothing else in the
-  // bank matches — otherwise they are a regex nobody exercises, and this file's
-  // own standard is that every guard has an assertion that reddens without it.
-  // (Verified by mutation: deleting either line makes exactly this one fail.)
+  // The one alternative this task ADDED, on a sentence nothing else in the bank
+  // matches — otherwise it is a regex nobody exercises, and this file's own
+  // standard is that every guard has an assertion that reddens without it
+  // (verified by mutation: deleting the line makes exactly this one fail).
   eq(
     'a colon after "remember" is a directive, as 「记住：」 is',
     classifyText('remember: invoices go to the archive folder', { source: 'user' }).includes(SIGNAL.REMEMBER_REQUEST),
     true,
   );
+  // THE POLITE FORMS MUST AGREE WITH BASE, and this is the regression test for the
+  // worst thing this task ever did. A drafted `\bplease\s+(?:always|never)\b`
+  // alternative fired mid-sentence and inside negations, so a polite REFUSAL —
+  // "please never mind, I found it" — classified as REMEMBER_REQUEST, and
+  // `lib/review.js` writes a user-source REMEMBER_REQUEST to disk with NO
+  // confirmation. The target is therefore the COMPOSITION, because the composition
+  // is what writes the file: `classifyText` first, and only if that fires does
+  // `userDirectiveOk` get a say. `userDirectiveOk` on its own is a shape check
+  // ("are these the user's own words aimed at the agent") and answers `true` for
+  // these sentences — correctly. Asserting it alone would test the wrong half.
+  const writesItselfFromUser = (sentence) =>
+    classifyText(sentence, { source: 'user' })[0] === SIGNAL.REMEMBER_REQUEST && userDirectiveOk(sentence);
+  for (const sentence of [
+    'please always check the log',
+    'please never mind, I found it',
+    'please always run the full suite',
+    'please never touch the production branch again',
+  ]) {
+    eq(
+      `a polite phrase is not a directive: ${sentence.slice(0, 26)}`,
+      classifyText(sentence, { source: 'user' }).length,
+      0,
+    );
+    eq(
+      `and it never reaches the ungated write path: ${sentence.slice(0, 26)}`,
+      writesItselfFromUser(sentence),
+      false,
+    );
+  }
+  // The positive control: a genuine clause-opening directive IS still a request and
+  // still writes itself, so the negatives above are not passing because the bank
+  // went dead.
   eq(
-    'and "please always/never" is a request, as 「请务必」 is',
-    classifyText('please always put invoices in the archive folder', { source: 'user' }).includes(SIGNAL.REMEMBER_REQUEST),
+    'while a real clause-opening directive still is one',
+    classifyText('Always run the full suite before every commit.', { source: 'user' }).includes(SIGNAL.REMEMBER_REQUEST),
     true,
   );
   eq(
-    'the "never" half of it too',
-    classifyText('please never put invoices in the repo root', { source: 'user' }).includes(SIGNAL.REMEMBER_REQUEST),
+    'and still takes the ungated path',
+    writesItselfFromUser('Always run the full suite before every commit.'),
     true,
   );
   // The bare adverb is the P0-1 bug and MUST stay closed. Widening `always` /
@@ -1207,20 +1239,27 @@ start('language — English parity without demoting Chinese');
   );
 
   // -------------------------------------------------------------- preference
+  // One fixture per alternative, and each fixture is triggered by EXACTLY the one
+  // alternative it is here for. That property is checked, not assumed: deleting
+  // any single alternative below turns exactly its own fixture red. The earlier
+  // comment here claimed this without it being true — two of the three `instead of`
+  // fixtures satisfied overlapping alternatives, so two alternatives could be
+  // deleted with the suite still green. The fixtures were separated rather than the
+  // comment corrected, because an alternative no fixture isolates is an alternative
+  // that can be deleted silently.
   const EN_PREFERENCE = [
-    'I prefer tabs over spaces',
-    'my preference is two-space indent',
-    'our convention is to use tabs',
-    'we prefer to keep tests next to the source',
-    'prefer the archive folder instead of the root for invoices',
-    // `instead of` in the OTHER order. The two orders are separate alternatives
-    // because English puts the replacement on either side, and each has this one
-    // fixture that the other cannot satisfy (mutation-checked).
-    'instead of npm, run pnpm',
+    ['I prefer tabs over spaces', 'first person singular'],
+    ['my preference is two-space indent', 'possessive singular'],
+    ['our convention is to use tabs', 'our … is + directive'],
+    ['we prefer to keep tests next to the source', 'first person plural'],
+    ['prefer the archive folder for invoices', 'clause-initial prefer'],
+    ['I strongly prefer tabs instead of spaces here', 'prefer … instead of'],
+    ['I use pnpm instead of npm', 'I/we use … instead of'],
+    ['always use tabs instead of spaces', 'always … instead of'],
   ];
-  for (const sentence of EN_PREFERENCE) {
+  for (const [sentence, why] of EN_PREFERENCE) {
     eq(
-      `English preference shape: ${sentence.slice(0, 28)}`,
+      `English preference shape (${why}): ${sentence.slice(0, 24)}`,
       classifyText(sentence, { source: 'user' }).includes(SIGNAL.USER_PREFERENCE),
       true,
     );
@@ -1234,6 +1273,20 @@ start('language — English parity without demoting Chinese');
     classifyText('our convention is documented elsewhere', { source: 'user' }).includes(SIGNAL.USER_PREFERENCE),
     false,
   );
+  // `instead of` on its own is NOT a preference — it is how a one-off
+  // substitution is phrased. The first draft accepted any `use X instead of Y`
+  // and this sentence became a durable rule.
+  for (const sentence of [
+    'use staging instead of prod now',
+    'run pnpm instead of npm',
+    'instead of npm, run pnpm',
+  ]) {
+    eq(
+      `a one-off substitution is not a preference: ${sentence.slice(0, 24)}`,
+      classifyText(sentence, { source: 'user' }).includes(SIGNAL.USER_PREFERENCE),
+      false,
+    );
+  }
   // The Chinese half of the same bank, asserted in the same place.
   for (const sentence of ['我更喜欢用中文回复', '我想让你以后回复都用中文，不要夹英文。']) {
     eq(
@@ -1307,6 +1360,26 @@ start('language — English parity without demoting Chinese');
   eq('and the knob really is read', outputLanguage({ fallback: 'en' }), 'en');
   eq('with auto it follows the evidence', outputLanguage({ fallback: 'auto' }, '请记住这条规则'), 'zh');
   eq('and auto on an undecidable sample stays und', outputLanguage({ fallback: 'auto' }, '123 456'), 'und');
+
+  // AND the knob is read through the REAL wiring, not only through
+  // `outputLanguage` directly. `review.languageFor` / `review.limits.language` were
+  // exported with nothing calling them, so the whole block could be deleted with
+  // this suite still green — a producer with no consumer, which is the same defect
+  // as a config key with no reader. These assertions exist to make that deletion
+  // red. `'und'` is asserted explicitly because the create path (a later task) must
+  // SEE it and decide, not be handed a default dressed as a detection.
+  {
+    const auto = makeWorld(makeHome('language-knob-auto'));
+    eq('review reports the resolved language knob', auto.review.limits.language, 'auto');
+    eq('and languageFor follows Chinese evidence', auto.review.languageFor('请记住这条规则'), 'zh');
+    eq('and English evidence', auto.review.languageFor('remember this rule'), 'en');
+    eq('and passes "und" through instead of guessing', auto.review.languageFor('123 456'), 'und');
+    eq('and reports und for an empty sample', auto.review.languageFor(''), 'und');
+
+    const pinned = makeWorld(makeHome('language-knob-pinned'), { language: { fallback: 'zh' } });
+    eq('a pinned fallback overrides the evidence', pinned.review.languageFor('remember this rule'), 'zh');
+    eq('and the resolved limit reflects the pin', pinned.review.limits.language, 'zh');
+  }
 }
 
 // ============================================================ 6. extract
