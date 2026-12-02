@@ -1124,6 +1124,89 @@ function findActionRow(tree) {
 }
 
 /**
+ * Drive the REAL `LearnPanelPage` through a hook runtime, so a bulk handler can be run
+ * end-to-end instead of being stubbed out.
+ *
+ * The page is loaded by an `api` built here from a small spec: `skills` are what `list`
+ * answers, `refuse` maps a skill name to the answer `setAdopted` gives it instead of OK, and
+ * `proposals` are what `listProposals` answers. Every call is recorded, so a test can assert
+ * WHICH method a click reached — which is what distinguishes a consent write from an
+ * approval.
+ *
+ * The runtime lives here rather than inline because BOTH bulk paths (`onMaster` and
+ * `onFamily`) and the row's proposal buttons need the same scaffolding, and a second copy is
+ * a second thing to drift.
+ */
+async function drivePage({ skills = [], proposals = [], refuse = {}, overrides = {}, lang = 'en' } = {}) {
+  const slots = [];
+  let cursor = 0;
+  let effects = [];
+  const React = {
+    useState(initial) {
+      const index = cursor;
+      cursor += 1;
+      if (!(index in slots)) slots[index] = typeof initial === 'function' ? initial() : initial;
+      return [slots[index], (next) => { slots[index] = typeof next === 'function' ? next(slots[index]) : next; }];
+    },
+    useEffect(fn) { effects.push(fn); },
+    useCallback(fn) { return fn; },
+    useMemo(fn) { return fn(); },
+    useRef(value) { return { current: value }; },
+  };
+  const previous = activeReact;
+  activeReact = React;
+  const calls = [];
+  const api = {
+    async load() {
+      calls.push(['load']);
+      return {
+        skills: { kind: 'ok', payload: { skills } },
+        proposals: { kind: 'ok', payload: { proposals } },
+      };
+    },
+    async setAdopted(name, adopted) {
+      calls.push(['setAdopted', name, adopted]);
+      if (Object.prototype.hasOwnProperty.call(refuse, name)) return refuse[name];
+      return { kind: 'ok', payload: { ok: true, adopted, name } };
+    },
+    async approve(id) {
+      calls.push(['approveProposal', id]);
+      return { kind: 'ok', payload: { ok: true, name: id, hunks: 1 } };
+    },
+    async reject(id, reason) {
+      calls.push(['rejectProposal', id, reason]);
+      return { kind: 'ok', payload: { ok: true, name: id } };
+    },
+    ...overrides,
+  };
+  const render = () => {
+    cursor = 0;
+    effects = [];
+    const tree = plugin.Panel({ t: makeT2(lang), api });
+    for (const effect of effects) effect();
+    return tree;
+  };
+  // First pass starts the load; the caller renders again once it has settled.
+  render();
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  const initial = render();
+  return {
+    calls,
+    initial,
+    render,
+    api,
+    /** The notice as the OWNER reads it: rendered through the real body and flattened. */
+    noticeText: (page) => {
+      const element = findMarked(expand(plugin.PanelBody({ ...page.props })), 'data-learn-notice');
+      return element === null || element === undefined ? '' : JSON.stringify(element);
+    },
+    /** Every call after the last read, so a click's real destination is visible. */
+    writesSince: (mark) => calls.slice(mark).filter((call) => call[0] !== 'load'),
+    restore: () => { activeReact = previous; },
+  };
+}
+
+/**
  * The adopt toggle for one skill. Keyed on `data-learn-toggle`, which the row sets to the
  * skill name, so this finds the control a user would click rather than any checkbox.
  */
@@ -1621,56 +1704,241 @@ function markersOf(tree, name) {
 // bulk handler against a store that refuses the middle write, which is the scenario the
 // review named. The notice must name the refusal, not print a success count.
 {
-  const slots = [];
-  let cursor = 0;
-  let effects = [];
-  const React = {
-    useState(initial) {
-      const index = cursor; cursor += 1;
-      if (!(index in slots)) slots[index] = typeof initial === 'function' ? initial() : initial;
-      return [slots[index], (next) => { slots[index] = typeof next === 'function' ? next(slots[index]) : next; }];
-    },
-    useEffect(fn) { effects.push(fn); },
-    useCallback(fn) { return fn; }, useMemo(fn) { return fn(); }, useRef(value) { return { current: value }; },
-  };
-  const previous = activeReact;
-  activeReact = React;
-  const render = () => {
-    cursor = 0; effects = [];
-    const tree = plugin.Panel({ t: makeT2('en'), api });
-    for (const effect of effects) effect();
-    return tree;
-  };
-
   const skills = [skillRow({ name: 'a' }), skillRow({ name: 'b' }), skillRow({ name: 'c' })];
-  const refusedName = 'b';
-  const api = {
-    async load() { return { skills: { kind: 'ok', payload: { skills } }, proposals: { kind: 'ok', payload: { proposals: [] } } }; },
-    async setAdopted(name, adopted) {
-      if (name === refusedName) return { kind: 'refused', reason: 'locked', message: 'the store lock was not acquired' };
-      return { kind: 'ok', payload: { ok: true, adopted, name } };
-    },
-  };
-  render();
+  const page = await drivePage({
+    skills,
+    refuse: { b: { kind: 'refused', reason: 'locked', message: 'the store lock was not acquired' } },
+  });
+  eq('the page loaded the three skills before the bulk write', page.initial.props.model.rows.length, 3);
+  await page.initial.props.onMaster(true);
   await new Promise((resolve) => setTimeout(resolve, 0));
-  const page = render();
-  eq('the page loaded the three skills before the bulk write', page.props.model.rows.length, 3);
-  await page.props.onMaster(true);
-  await new Promise((resolve) => setTimeout(resolve, 0));
-  const after = render();
-  // The notice the page produced, read from the state it hands `PanelBody`.
+  const after = page.render();
   const notice = after.props.view.notice;
   ok('a mixed bulk shows a notice', notice !== null && notice !== undefined);
   eq('and it is the partial state, not success', notice?.key, 'notice.partial');
-  // Rendered through the REAL component, so this is the sentence the owner sees.
-  const shown = expand(plugin.PanelBody({ ...after.props }));
-  const noticeElement = findMarked(shown, 'data-learn-notice');
-  ok('the notice reaches the screen', noticeElement !== null && noticeElement !== undefined);
-  const text = JSON.stringify(noticeElement);
+  const text = page.noticeText(after);
+  ok('the notice reaches the screen', text !== '');
   ok('the notice is NOT the plain success sentence', !text.includes('Adopted every skill'), { text });
   ok('it names the refusal reason', text.includes('locked'), { text });
   ok('and the counts of both outcomes', /\b2\b/.test(text) && /\b1\b/.test(text), { text });
-  activeReact = previous;
+  page.restore();
+}
+
+
+
+// --- S1: the FAMILY bulk path, end to end --------------------------------
+// H1 fixed both bulk writers, but only `master` was pinned end-to-end: `panelBulkNotice` was
+// only ever driven with `notice.masterOn`, and the two `notice.family` uses covered
+// partialNone/transport. So reverting `family` to its original count-only body — "Adopted
+// {count} skills in this family", no reason, success regardless — still passed 809/809.
+// A mid-way refusal in a family adopt is the same ordinary event as in the master switch
+// (N sequential writes against a per-write lock), so it must be pinned the same way.
+//
+// The family is selected by PREFIX, so these fixtures use a real prefix rather than the
+// master switch's "everything".
+{
+  const familySkills = [
+    skillRow({ name: 'fam-a', adopted: false }),
+    skillRow({ name: 'fam-b', adopted: false }),
+    skillRow({ name: 'fam-c', adopted: false }),
+    skillRow({ name: 'other-d', adopted: false }),   // outside the family: never touched
+  ];
+
+  // (a) ALL OK: every family member adopted, the success sentence, the count.
+  const okRun = await drivePage({ skills: familySkills.map((row) => ({ ...row })) });
+  await okRun.initial.props.onFamily('fam-');
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  const okAfter = okRun.render();
+  const okWrites = okRun.writesSince(0);
+  eq('an all-ok family adopt writes only its members', okWrites.length, 3);
+  eq('and never the skill outside the prefix', okWrites.some((call) => call[1] === 'other-d'), false);
+  eq('so it is the success notice', okAfter.props.view.notice?.key, 'notice.family');
+  ok('which carries the count of what changed', okRun.noticeText(okAfter).includes('3'), { text: okRun.noticeText(okAfter) });
+
+  // (b) THE MIXED CASE — the one the review named. The middle member refuses.
+  const mixedRun = await drivePage({
+    skills: familySkills.map((row) => ({ ...row })),
+    refuse: { 'fam-b': { kind: 'refused', reason: 'locked', message: 'the store lock was not acquired' } },
+  });
+  await mixedRun.initial.props.onFamily('fam-');
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  const mixedAfter = mixedRun.render();
+  const mixedText = mixedRun.noticeText(mixedAfter);
+  eq('a mixed family adopt is the PARTIAL state, not success', mixedAfter.props.view.notice?.key, 'notice.partial');
+  ok('the rendered notice names the refusal reason', mixedText.includes('locked'), { text: mixedText });
+  ok('and reports both counts (2 changed, 1 refused)', /\b2\b/.test(mixedText) && /\b1\b/.test(mixedText), { text: mixedText });
+  ok('it is NOT the old success sentence', !/Adopted 3 skills/.test(mixedText), { text: mixedText });
+  ok('and it never claims the whole family was adopted', !/Adopted 2 skills in this family\\.?$/.test(mixedText), { text: mixedText });
+
+  // (c) ALL REFUSED: nothing changed, and the notice says so with the reason.
+  const noneRun = await drivePage({
+    skills: familySkills.map((row) => ({ ...row })),
+    refuse: {
+      'fam-a': { kind: 'refused', reason: 'missing', message: 'the skill is not on disk' },
+      'fam-b': { kind: 'refused', reason: 'missing', message: 'the skill is not on disk' },
+      'fam-c': { kind: 'refused', reason: 'missing', message: 'the skill is not on disk' },
+    },
+  });
+  await noneRun.initial.props.onFamily('fam-');
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  const noneAfter = noneRun.render();
+  const noneText = noneRun.noticeText(noneAfter);
+  eq('an all-refused family adopt is the partialNone state', noneAfter.props.view.notice?.key, 'notice.partialNone');
+  ok('it says nothing changed', /nothing changed/i.test(noneText), { text: noneText });
+  ok('and names the reason', noneText.includes('missing'), { text: noneText });
+  ok('and never reads as a success', !/^.*Adopted \\d+ skills in this family/.test(noneText), { text: noneText });
+
+  // (d) A family with nothing to do: no writes, and the noop sentence rather than "0".
+  const noopRun = await drivePage({ skills: familySkills.map((row) => ({ ...row, adopted: true })) });
+  await noopRun.initial.props.onFamily('fam-');
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  const noopAfter = noopRun.render();
+  eq('a family that is already adopted writes nothing', noopRun.writesSince(0).length, 0);
+  eq('and says there was nothing to do', noopAfter.props.view.notice?.key, 'notice.masterNoop');
+
+  okRun.restore();
+  mixedRun.restore();
+  noneRun.restore();
+  noopRun.restore();
+}
+
+
+
+// --- S2: the ROW's own proposal buttons, clicked -------------------------
+// L1 proved the PAGE keeps consent, approval and rejection in three props — but the row
+// re-wires the proposal card's callbacks itself, and that rewiring was never exercised.
+// Restoring `onApprove: (id) => onAdopt(\`approve:${id}\`, null)` inside the row kept
+// 809/809 green, because every L1 assertion read the page's props and no test ever clicked
+// a proposal button. With the real `onAdopt` that turns an Approve click into
+// `setAdopted('approve:p1', null)` — a consent write where an approval was asked for.
+//
+// This renders `PanelSkillRow` DIRECTLY (not `PanelBody` with stubs), clicks the card's
+// buttons through the real component tree, and asserts which handler they reach.
+{
+  const proposal = {
+    id: 'p1', name: 'pty-row', status: 'pending', expired: false, stale: false,
+    applied: false, rejected: false, pending: true, approvable: true, interactive: true,
+    diff: '--- a\n+++ b\n@@ -1 +1 @@\n-x\n+y\n', rationale: 'because', createdAt: '2026-12-02 09:00',
+    ageDays: 1, expiryDays: 7, rejectReason: null, targetAdopted: true, targetArchivable: false,
+  };
+  const row = {
+    name: 'pty-row', description: 'a skill', adopted: true, managed: false, archivable: false,
+    protected: false, owner: null, createdBy: null, adoptedAt: null,
+    lastWrite: '2026-12-02 10:00', pending: 1, proposals: [proposal],
+  };
+
+  const clickRow = () => {
+    const seen = { adopt: [], approve: [], reject: [], open: [] };
+    const tree = expand(plugin.PanelSkillRow({
+      row,
+      t: makeT2('en'),
+      open: true,
+      busy: null,
+      onAdopt: (name, wanted) => seen.adopt.push([name, wanted]),
+      onApprove: (id) => seen.approve.push(id),
+      onReject: (id) => seen.reject.push(id),
+      onOpen: (name) => seen.open.push(name),
+    }));
+    return { tree, seen };
+  };
+
+  // The card's buttons, found the way a user finds them: the rendered actions row.
+  const buttonIn = (tree, key) => {
+    let found = null;
+    const walk = (node) => {
+      if (found !== null || node === null || typeof node !== 'object') return;
+      if (Array.isArray(node)) { node.forEach(walk); return; }
+      if (node.props?.['data-learn-action'] === key) { found = node; return; }
+      for (const value of Object.values(node.props ?? {})) walk(value);
+    };
+    walk(tree);
+    return found;
+  };
+
+  const approveRun = clickRow();
+  const approveButton = buttonIn(approveRun.tree, 'approve');
+  ok('the row renders an Approve button on a pending proposal', approveButton !== null && approveButton !== undefined);
+  approveButton?.props?.onClick?.();
+  eq('clicking Approve reaches onApprove exactly once', approveRun.seen.approve.length, 1);
+  eq('with the proposal id', approveRun.seen.approve[0], 'p1');
+  eq('and NEVER becomes a consent write', approveRun.seen.adopt.length, 0);
+  eq('nor a consent write keyed like the old channel',
+    approveRun.seen.adopt.some((call) => String(call[0]).startsWith('approve:')), false);
+
+  const rejectRun = clickRow();
+  const rejectButton = buttonIn(rejectRun.tree, 'reject');
+  ok('the row renders a Reject button on a pending proposal', rejectButton !== null && rejectButton !== undefined);
+  rejectButton?.props?.onClick?.();
+  eq('clicking Reject reaches onReject exactly once', rejectRun.seen.reject.length, 1);
+  eq('with the proposal id', rejectRun.seen.reject[0], 'p1');
+  eq('and never a consent write', rejectRun.seen.adopt.length, 0);
+
+  // The same over a hostile proposal id, so the row cannot be routing by name shape.
+  const hostileRow = {
+    ...row,
+    proposals: [{ ...proposal, id: 'approve:p1' }],
+  };
+  const seenHostile = { adopt: [], approve: [] };
+  const hostileTree = expand(plugin.PanelSkillRow({
+    row: hostileRow, t: makeT2('en'), open: true, busy: null,
+    onAdopt: (name, wanted) => seenHostile.adopt.push([name, wanted]),
+    onApprove: (id) => seenHostile.approve.push(id),
+    onReject() {}, onOpen() {},
+  }));
+  buttonIn(hostileTree, 'approve')?.props?.onClick?.();
+  eq('a proposal whose ID looks like the old prefix still reaches onApprove',
+    seenHostile.approve.join(','), 'approve:p1');
+  eq('and is never re-encoded into a consent call', seenHostile.adopt.length, 0);
+
+  // And the row's own toggle is still a consent action, not an approval.
+  const toggleRun = clickRow();
+  const toggle = findToggle(toggleRun.tree, 'pty-row');
+  toggle?.props?.onChange?.();
+  eq('the row’s adopt toggle reaches onAdopt', toggleRun.seen.adopt.length, 1);
+  eq('with the row’s own name and the opposite state', toggleRun.seen.adopt[0]?.join('|'), 'pty-row|false');
+  eq('and never an approval', toggleRun.seen.approve.length, 0);
+}
+
+// The same claim through the PAGE: a real Approve click on a real row must call
+// approveProposal on the api, not setAdopted. This is the end-to-end twin of the block
+// above, and it is what catches a rewiring that survives the direct render.
+{
+  const row = {
+    name: 'pty-page', description: 'a skill', adopted: true, managed: false, archivable: false,
+    protected: false, owner: null, createdBy: null, adoptedAt: null, lastWrite: '2026-12-02 10:00',
+    pending: 1, proposals: [{
+      id: 'p-page', name: 'pty-page', status: 'pending', expired: false, stale: false,
+      applied: false, rejected: false, pending: true, approvable: true, interactive: true,
+      diff: '--- a\n+++ b\n@@ -1 +1 @@\n-x\n+y\n', rationale: null, createdAt: '2026-12-02 09:00',
+      ageDays: 1, expiryDays: 7, rejectReason: null, targetAdopted: true, targetArchivable: false,
+    }],
+  };
+  const page = await drivePage({ skills: [row], proposals: [row.proposals[0]] });
+  // Expand the row so its proposal card renders.
+  page.initial.props.onOpen?.('pty-page');
+  const expanded = page.render();
+  const shown = expand(plugin.PanelBody({ ...expanded.props, view: { ...expanded.props.view, open: 'pty-page' } }));
+  let approved = null;
+  let rejected = null;
+  const walk = (node) => {
+    if (node === null || typeof node !== 'object') return;
+    if (Array.isArray(node)) { node.forEach(walk); return; }
+    if (node.props?.['data-learn-action'] === 'approve') approved = node;
+    if (node.props?.['data-learn-action'] === 'reject') rejected = node;
+    for (const value of Object.values(node.props ?? {})) walk(value);
+  };
+  walk(shown);
+  ok('the page renders an Approve control for the pending proposal', approved !== null);
+  const mark = page.calls.length;
+  approved?.props?.onClick?.();
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  const writes = page.writesSince(mark);
+  eq('a page Approve click calls approveProposal exactly once', writes.length, 1);
+  eq('and it is approveProposal', writes[0]?.[0], 'approveProposal');
+  eq('with the proposal id', writes[0]?.[1], 'p-page');
+  eq('never a consent write', writes.some((call) => call[0] === 'setAdopted'), false);
+  void rejected;
+  page.restore();
 }
 
 
