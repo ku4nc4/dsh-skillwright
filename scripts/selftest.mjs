@@ -35,7 +35,7 @@ import { DISCIPLINE_SECTION, RULE_EXCERPT_MAX_CHARS, createHostHooks, guardSkill
 import { migrateOwnSkills, optionalSkillsService, pickSurvivor, probeLearnedRoot } from '../lib/index.js';
 import { createManaged } from '../lib/managed.js';
 import { LEARNED_PROVIDER, LEARNED_RANK, createLearnedProvider, registerLearnedProvider } from '../lib/provider.js';
-import { createReview, parseRuleLine, renderRule, RULE_BUDGET, RULE_BUDGET_CHARS, UMBRELLAS } from '../lib/review.js';
+import { SELF_REFERENCE_RE, classifyRoute, createReview, parseRuleLine, renderRule, RULE_BUDGET, RULE_BUDGET_CHARS, UMBRELLAS } from '../lib/review.js';
 import {
   escapeBraces,
   findInjection,
@@ -75,6 +75,9 @@ import {
   assistantObservationOk,
   userDirectiveOk,
   LONGEST_USER_DIRECTIVE,
+  detectLanguage,
+  outputLanguage,
+  CJK_SHARE_THRESHOLD,
 } from '../lib/text.js';
 import { DEFAULT_SKILL_DESCRIPTION, DEFAULT_SKILL_NAME, defaultSkillText } from '../lib/skillfile.js';
 const here = dirname(fileURLToPath(import.meta.url));
@@ -1118,6 +1121,192 @@ start('text — the user\'s own words, in their own idioms');
   eq('and it is filed as a user correction', seen.source, 'user');
   eq('and the window can see it', plainCapture.window('plain').items.length, 1);
   eq('and a pure task instruction still does not', plainCapture.recordUserMessage('plain', '把 `lib/text.js` 改成 40。'), null);
+}
+
+// ================================================= 5b. language parity
+
+start('language — English parity without demoting Chinese');
+{
+  // The brief's five assertions, verbatim. English was the gap: every one of
+  // the four banks was reachable only through a Chinese idiom, so an English
+  // session could correct the agent all day and the loop stayed silent. The
+  // fix is ADDITIVE — every Chinese alternative stays exactly where it was —
+  // and this section is what keeps it additive: the Chinese halves are
+  // asserted here in the same breath as the English ones, so a later "tidy
+  // up" that deletes an alternative cannot pass by only testing English.
+  eq(
+    'an English remember request is a remember request',
+    classifyText('please remember that invoices go to the archive folder', { source: 'user' }).includes(SIGNAL.REMEMBER_REQUEST),
+    true,
+  );
+  eq(
+    'and the Chinese sentence for the same signal still is one',
+    classifyText('记住：以后都用 pnpm，不要用 npm', { source: 'user' }).includes(SIGNAL.REMEMBER_REQUEST),
+    true,
+  );
+  eq('detectLanguage reads Chinese as zh', detectLanguage('请记住这条规则'), 'zh');
+  eq('detectLanguage reads English as en', detectLanguage('remember this rule'), 'en');
+  eq('detectLanguage refuses to guess on digits alone', detectLanguage('123 456'), 'und');
+
+  // ---------------------------------------------------------------- remember
+  // Each of these is a shape a real English user writes. They are NOT invented
+  // sentences graded by eye: the four phrasings the brief names (`remember`,
+  // `note that`, `from now on`, `always`, `never`) each appear in their two
+  // natural positions, plus the negative controls that must stay silent.
+  const EN_REMEMBER = [
+    'please remember that invoices go to the archive folder',
+    'remember to put invoices in the archive folder, not the root',
+    'note that invoices go to the archive folder',
+    'from now on, invoices go to the archive folder',
+    'going forward, put invoices in the archive folder',
+    'always put invoices in the archive folder',
+    'never put invoices in the repo root',
+  ];
+  for (const sentence of EN_REMEMBER) {
+    eq(
+      `English remember shape: ${sentence.slice(0, 28)}`,
+      classifyText(sentence, { source: 'user' }).includes(SIGNAL.REMEMBER_REQUEST),
+      true,
+    );
+  }
+  // The two alternatives this task ADDED, each on a sentence nothing else in the
+  // bank matches — otherwise they are a regex nobody exercises, and this file's
+  // own standard is that every guard has an assertion that reddens without it.
+  // (Verified by mutation: deleting either line makes exactly this one fail.)
+  eq(
+    'a colon after "remember" is a directive, as 「记住：」 is',
+    classifyText('remember: invoices go to the archive folder', { source: 'user' }).includes(SIGNAL.REMEMBER_REQUEST),
+    true,
+  );
+  eq(
+    'and "please always/never" is a request, as 「请务必」 is',
+    classifyText('please always put invoices in the archive folder', { source: 'user' }).includes(SIGNAL.REMEMBER_REQUEST),
+    true,
+  );
+  eq(
+    'the "never" half of it too',
+    classifyText('please never put invoices in the repo root', { source: 'user' }).includes(SIGNAL.REMEMBER_REQUEST),
+    true,
+  );
+  // The bare adverb is the P0-1 bug and MUST stay closed. Widening `always` /
+  // `never` is one bad regex away from re-opening it, so the two shapes that
+  // killed v0.1.0 are asserted again here, next to the widening that threatens
+  // them.
+  eq(
+    'a bare "always" in prose is still not a request',
+    classifyText('it always fails on the second run', { source: 'user' }).includes(SIGNAL.REMEMBER_REQUEST),
+    false,
+  );
+  eq(
+    'and the debug monologue is still silent',
+    classifyText(
+      "I'm checking how the always pattern matches against assistant-plan text, and it looks like it won't trigger.",
+      { source: 'user' },
+    ).length,
+    0,
+  );
+
+  // -------------------------------------------------------------- preference
+  const EN_PREFERENCE = [
+    'I prefer tabs over spaces',
+    'my preference is two-space indent',
+    'our convention is to use tabs',
+    'we prefer to keep tests next to the source',
+    'prefer the archive folder instead of the root for invoices',
+    // `instead of` in the OTHER order. The two orders are separate alternatives
+    // because English puts the replacement on either side, and each has this one
+    // fixture that the other cannot satisfy (mutation-checked).
+    'instead of npm, run pnpm',
+  ];
+  for (const sentence of EN_PREFERENCE) {
+    eq(
+      `English preference shape: ${sentence.slice(0, 28)}`,
+      classifyText(sentence, { source: 'user' }).includes(SIGNAL.USER_PREFERENCE),
+      true,
+    );
+  }
+  // The negative control for the `our … is` alternative, and the reason it
+  // demands a directive continuation rather than ending at the noun phrase. The
+  // first draft fired on this sentence: it is a statement about where a document
+  // lives, not a habit, and it classified as a user preference.
+  eq(
+    '"our convention is documented elsewhere" is not a preference',
+    classifyText('our convention is documented elsewhere', { source: 'user' }).includes(SIGNAL.USER_PREFERENCE),
+    false,
+  );
+  // The Chinese half of the same bank, asserted in the same place.
+  for (const sentence of ['我更喜欢用中文回复', '我想让你以后回复都用中文，不要夹英文。']) {
+    eq(
+      `Chinese preference still survives the widening: ${sentence.slice(0, 12)}`,
+      classifyText(sentence, { source: 'user' }).includes(SIGNAL.USER_PREFERENCE),
+      true,
+    );
+  }
+
+  // --------------------------------------------------------- self-reference
+  // `SELF_REFERENCE_RE` decides the fourth umbrella (`agent-engineering`), and
+  // it was Chinese-only. An English rule about a review loop is the same kind
+  // of content, so it has to route to the same place — and an ordinary English
+  // technique must still NOT, or the fourth umbrella swallows the library.
+  const selfRef = SELF_REFERENCE_RE;
+  for (const sentence of [
+    'the refusal list must be ordered by whether an object is concrete, not by length',
+    'our review prompt asks for a rule every turn, which is why the model invents them',
+  ]) {
+    eq(`English self-reference is recognised: ${sentence.slice(0, 24)}`, selfRef.test(sentence), true);
+  }
+  eq('the Chinese self-reference fixture still is', selfRef.test('拒绝清单要按「有没有具体对象」排，不能只按长度。'), true);
+  eq(
+    'and an English self-referential rule routes to the fourth home',
+    classifyRoute('TECHNIQUE', 'the refusal list must be ordered by whether an object is concrete, not by length'),
+    'agent-engineering',
+  );
+  eq(
+    'while an ordinary English technique does not',
+    classifyRoute('TECHNIQUE', 'run the node scripts/selftest.mjs suite before every commit'),
+    'tool-recovery',
+  );
+
+  // --------------------------------------------------------- detectLanguage
+  // The threshold is a NUMBER in the source, and a number in a comment is a
+  // number nobody tests. These are the boundaries it promises: Chinese text is
+  // zh, English is en, a mixed sentence follows the CJK share, and a sample
+  // with no letters at all is und rather than a coin flip.
+  eq('pure Chinese is zh', detectLanguage('把构建脚本放到 scripts 目录'), 'zh');
+  eq('pure English is en', detectLanguage('put the build script under scripts'), 'en');
+  eq('a mixed sentence with mostly Chinese is still zh', detectLanguage('这个 gate 的 refusal list 要按具体对象排，不能只按长度，否则会漏掉真正的规则'), 'zh');
+  eq('a mixed sentence with mostly English is en', detectLanguage('the gate should order the refusal list by concrete object rather than by 长度'), 'en');
+  eq('no letters at all is und', detectLanguage('123 456'), 'und');
+  eq('an empty sample is und', detectLanguage(''), 'und');
+  eq('punctuation only is und', detectLanguage('—— … !!!'), 'und');
+  eq('whitespace only is und', detectLanguage('   \n\t '), 'und');
+  // The share, pinned AT the boundary rather than somewhere in the middle of the
+  // range. 3 CJK / 7 Latin is exactly 0.3 and must be zh (the rule is ≥); 3 CJK /
+  // 8 Latin is 0.273 and must be en. These two strings differ by one letter, which
+  // is the point: a future "tidy" of the constant to 1/3 or 0.25 moves one of them.
+  eq('exactly the documented share reads as Chinese', detectLanguage('中文中 abcdefg'), 'zh');
+  eq('one letter past it falls back to the Latin majority', detectLanguage('中文中 abcdefgh'), 'en');
+  eq('the share is the documented 30%, not a fraction that merely rounds like it', CJK_SHARE_THRESHOLD, 0.3);
+  // And the property the number exists for: code-heavy Chinese prose is still
+  // Chinese even though Latin letters are the majority of its tokens.
+  eq('a Chinese sentence full of English identifiers is still Chinese', detectLanguage('把 `dsh-learn` 的 gate 改成先看具体对象'), 'zh');
+  // A call with a non-string is not a crash: every caller in the loop hands it
+  // whatever the event feed produced.
+  eq('null is und, not a throw', detectLanguage(null), 'und');
+  eq('a number is und, not a throw', detectLanguage(42), 'und');
+
+  // ------------------------------------------------------------- config knob
+  // `language.fallback` is the one knob this task adds, and the repository's
+  // own rule is that a key with no reader is worse than no key. The reader
+  // is `detectLanguage`'s caller contract — `outputLanguage()` — which is
+  // asserted below, and this is the shape assertion the config section cannot
+  // make for a default it does not know.
+  eq('the language knob defaults to auto', normalizeConfig({}).language.fallback, 'auto');
+  eq('and it survives an explicit value', normalizeConfig({ language: { fallback: 'zh' } }).language.fallback, 'zh');
+  eq('and an unknown value degrades to auto', normalizeConfig({ language: { fallback: 'klingon' } }).language.fallback, 'auto');
+  eq('and the knob really is read', outputLanguage({ fallback: 'en' }), 'en');
+  eq('with auto it follows the evidence', outputLanguage({ fallback: 'auto' }, '请记住这条规则'), 'zh');
+  eq('and auto on an undecidable sample stays und', outputLanguage({ fallback: 'auto' }, '123 456'), 'und');
 }
 
 // ============================================================ 6. extract
