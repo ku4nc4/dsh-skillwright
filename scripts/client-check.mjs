@@ -69,11 +69,29 @@ function hookRuntime() {
   };
 }
 
+/**
+ * The hook runtime the fake `react` hands out.
+ *
+ * The bundle captures its `react` at factory time (`require('react')` once, at load), so a
+ * fake that RETURNS a runtime binds that runtime forever and a later test cannot swap it.
+ * The fake therefore returns this stable PROXY, whose every member looks the active runtime
+ * up at CALL time — which is what lets one loaded bundle be driven by several harnesses,
+ * including ones that re-render.
+ */
+let activeReact = null;
+const reactProxy = {
+  get useState() { return (activeReact ?? hookRuntime()).useState; },
+  get useEffect() { return (activeReact ?? hookRuntime()).useEffect; },
+  get useCallback() { return (activeReact ?? hookRuntime()).useCallback; },
+  get useMemo() { return (activeReact ?? hookRuntime()).useMemo; },
+  get useRef() { return (activeReact ?? hookRuntime()).useRef; },
+};
+
 const seenRequires = [];
 function fakeRequire(id) {
   seenRequires.push(id);
   if (id === 'react/jsx-runtime') return { jsx, jsxs };
-  if (id === 'react') return hookRuntime();
+  if (id === 'react') return reactProxy;
   throw new Error(`client.js required something it is not allowed to require: ${id}`);
 }
 const plugin = frame.factory(fakeRequire);
@@ -1048,15 +1066,15 @@ function expand(node) {
  * what makes 243 rows, an expired proposal and a never-recorded skill all renderable
  * in one pass.
  */
-function renderBody({ skills = [], proposals = [], filter = 'all', prefix = '', view = {}, lang = 'zh', handlers = {} } = {}) {
+function renderBody({ skills = [], proposals = [], filter = 'all', prefix = '', view = {}, lang = 'zh', handlers = {}, busy = null } = {}) {
   const t = makeT2(lang);
   const model = plugin.panelModel({ skills, proposals, filter, prefix });
   const tree = expand(plugin.PanelBody({
     model,
     t,
     view: { loaded: true, error: null, proposalsError: null, notice: null, open: null, ...view },
-    busy: null,
-    onFilter() {}, onPrefix() {}, onMaster() {}, onFamily() {}, onAdopt() {}, onToggle() {}, onRetry() {},
+    busy,
+    onFilter() {}, onPrefix() {}, onMaster() {}, onFamily() {}, onAdopt() {}, onApprove() {}, onReject() {}, onOpen() {}, onRetry() {},
     ...handlers,
   }));
   return { tree, model, text: JSON.stringify(tree) };
@@ -1099,6 +1117,35 @@ function findActionRow(tree) {
       found = node;
       return;
     }
+    for (const value of Object.values(node.props ?? {})) walk(value);
+  };
+  walk(tree);
+  return found;
+}
+
+/**
+ * The adopt toggle for one skill. Keyed on `data-learn-toggle`, which the row sets to the
+ * skill name, so this finds the control a user would click rather than any checkbox.
+ */
+function findToggle(tree, name) {
+  let found = null;
+  const walk = (node) => {
+    if (found !== null || node === null || typeof node !== 'object') return;
+    if (Array.isArray(node)) { node.forEach(walk); return; }
+    if (node.props?.['data-learn-toggle'] === name) { found = node; return; }
+    for (const value of Object.values(node.props ?? {})) walk(value);
+  };
+  walk(tree);
+  return found;
+}
+
+/** The first element carrying a given `data-learn-*` attribute. */
+function findMarked(tree, attribute) {
+  let found = null;
+  const walk = (node) => {
+    if (found !== null || node === null || typeof node !== 'object') return;
+    if (Array.isArray(node)) { node.forEach(walk); return; }
+    if (node.props?.[attribute] !== undefined) { found = node; return; }
     for (const value of Object.values(node.props ?? {})) walk(value);
   };
   walk(tree);
@@ -1237,6 +1284,85 @@ function markersOf(tree, name) {
     buttonsOf(renderBody({ skills, prefix: 'dsh-' }).tree).find((button) => button.key === 'adopt-family')?.disabled, false);
 }
 
+
+// --- H1: a bulk write reports what it actually did ------------------------
+// A bulk write is N sequential round trips against a per-write store lock, so a mid-way
+// refusal is ORDINARY. The first implementation counted only successes and then printed
+// "Adopted every skill (N changed)", so a run where M skills refused read as a success and
+// the refusal reason appeared NOWHERE — the exact defect the panel promises to prevent.
+// `panelBulkSummary` is the rule; `bulkNotice` is what the owner reads.
+{
+  const okAnswer = { kind: 'ok', payload: { ok: true } };
+  const refused = (reason) => ({ kind: 'refused', reason, message: `${reason} message` });
+  const transport = { kind: 'transport', code: 'gateway/internal', message: 'socket closed' };
+
+  // All OK.
+  const allOk = plugin.panelBulkSummary([okAnswer, okAnswer, okAnswer]);
+  eq('an all-ok bulk counts three changed', allOk.changed, 3);
+  eq('with nothing failed', allOk.failed, 0);
+  eq('and no reason to report', allOk.reason, null);
+
+  // Mixed: the refusal is counted AND its reason survives.
+  const mixed = plugin.panelBulkSummary([okAnswer, refused('locked'), okAnswer, refused('missing')]);
+  eq('a mixed bulk counts the two that landed', mixed.changed, 2);
+  eq('and the two that refused', mixed.failed, 2);
+  eq('and keeps the FIRST refusal’s reason', mixed.reason, 'locked');
+  ok('and its message, so the notice can explain', typeof mixed.message === 'string' && mixed.message.length > 0);
+
+  // All refused: nothing changed, and the summary still knows why.
+  const allRefused = plugin.panelBulkSummary([refused('protected'), refused('protected')]);
+  eq('an all-refused bulk changes nothing', allRefused.changed, 0);
+  eq('and counts both refusals', allRefused.failed, 2);
+  eq('with the reason kept', allRefused.reason, 'protected');
+
+  // A transport failure is a failure, but it must not be dressed as a store verdict.
+  const withTransport = plugin.panelBulkSummary([okAnswer, transport]);
+  eq('a transport failure still counts as failed', withTransport.failed, 1);
+  eq('and is marked as transport rather than a refusal', withTransport.transport, true);
+  eq('keeping the gateway code', withTransport.reason, 'gateway/internal');
+
+  eq('an empty bulk is empty, not a crash', JSON.stringify(plugin.panelBulkSummary([])), '{"changed":0,"failed":0,"reason":null,"message":null,"transport":false}');
+  eq('and a null answer list is empty too', plugin.panelBulkSummary(null).changed, 0);
+}
+
+// The notice the three states produce, rendered through the real `t`.
+{
+  const t = makeT2('en');
+  const okAnswer = { kind: 'ok', payload: { ok: true } };
+  const refused = { kind: 'refused', reason: 'locked', message: 'the store lock was not acquired' };
+
+  // Everything landed: the success sentence, with the count.
+  const okNotice = plugin.panelBulkNotice(plugin.panelBulkSummary([okAnswer, okAnswer]), t, 'notice.masterOn');
+  eq('an all-ok bulk announces success', okNotice.key, 'notice.masterOn');
+  ok('and its sentence carries the count', okNotice.text.includes('2'), { text: okNotice.text });
+
+  // Nothing to do: its own sentence, not "0 changed".
+  const noop = plugin.panelBulkNotice(plugin.panelBulkSummary([]), t, 'notice.masterOn');
+  eq('an empty bulk says there was nothing to do', noop.key, 'notice.masterNoop');
+
+  // MIXED: the state that was missing entirely. The count AND the reason must both show.
+  const mixed = plugin.panelBulkNotice(plugin.panelBulkSummary([okAnswer, refused, okAnswer]), t, 'notice.masterOn');
+  eq('a mixed bulk is its own state', mixed.key, 'notice.partial');
+  ok('and it reports how many changed', mixed.text.includes('2'), { text: mixed.text });
+  ok('and how many refused', mixed.text.includes('1'), { text: mixed.text });
+  ok('AND names the refusal reason', mixed.text.includes('locked'), { text: mixed.text });
+  ok('so it can never be read as plain success', !mixed.text.includes(t('notice.masterOn').replace('{count}', '2')),
+    { text: mixed.text });
+
+  // ALL refused: not a success, not a silent zero.
+  const none = plugin.panelBulkNotice(plugin.panelBulkSummary([refused, refused]), t, 'notice.family');
+  eq('an all-refused bulk is its own state', none.key, 'notice.partialNone');
+  ok('and it says nothing changed', /nothing changed/i.test(none.text), { text: none.text });
+  ok('and counts the refusals', none.text.includes('2'), { text: none.text });
+  ok('and names the reason', none.text.includes('locked'), { text: none.text });
+
+  // A transport failure says the connection died rather than inventing a verdict.
+  const died = plugin.panelBulkNotice(plugin.panelBulkSummary([{ kind: 'transport', code: 'gateway/internal', message: 'x' }]), t, 'notice.family');
+  ok('a transport failure does not borrow a store reason', !died.text.includes('"reason"') && /connection/i.test(died.text),
+    { text: died.text });
+}
+
+
 // 8b. the bulk paths: who a bulk write touches
 // The master switch and the family adopt are the same question with a different
 // predicate, so the rule lives in `panelBatchTargets` and is pinned directly. This is
@@ -1259,6 +1385,337 @@ function markersOf(tree, name) {
   eq('and neither does an empty string', plugin.panelBatchTargets(skills, true, '').join(','), '');
   eq('a malformed list is empty, not a throw', plugin.panelBatchTargets(null, true, null).join(''), '');
 }
+
+
+// --- M1: the master switch's actual state, not just its presence ---------
+// The old check counted the marker, which a switch that always reads "off" would also
+// pass. `masterOn` has two halves — at least one skill, and every one adopted — and both
+// are pinned, plus the disabled-on-empty rule that stops a switch being offered over a
+// library with nothing in it.
+{
+  const switchOf = (tree) => {
+    let found = null;
+    const walk = (node) => {
+      if (found !== null || node === null || typeof node !== 'object') return;
+      if (Array.isArray(node)) { node.forEach(walk); return; }
+      if (node.props?.['data-learn-master'] === 'true') { found = node; return; }
+      for (const value of Object.values(node.props ?? {})) walk(value);
+    };
+    walk(tree);
+    return found;
+  };
+  eq('an empty library reads "off" (no skill is adopted)',
+    switchOf(renderBody({ skills: [] }).tree)?.props?.checked, false);
+  eq('and the switch is disabled when there is nothing to adopt',
+    switchOf(renderBody({ skills: [] }).tree)?.props?.disabled, true);
+  eq('one unadopted skill keeps it "off"',
+    switchOf(renderBody({ skills: [skillRow({ name: 'a', adopted: true }), skillRow({ name: 'b', adopted: false })] }).tree)?.props?.checked, false);
+  eq('and it is enabled once there is anything to act on',
+    switchOf(renderBody({ skills: [skillRow({ name: 'a', adopted: false })] }).tree)?.props?.disabled, false);
+  eq('every skill adopted reads "on"',
+    switchOf(renderBody({ skills: [skillRow({ name: 'a', adopted: true }), skillRow({ name: 'b', adopted: true })] }).tree)?.props?.checked, true);
+  eq('the switch switches a real control',
+    switchOf(renderBody({ skills: [skillRow({ name: 'a', adopted: true })] }).tree)?.props?.role, 'switch');
+}
+
+// --- M2: the row's identity fields and its toggle -------------------------
+// These are the row's whole visible content, and all four were unpinned: dropping the
+// name, dropping the description, replacing last-write with a constant, and inverting the
+// toggle's argument each survived the suite.
+{
+  const row = skillRow({ name: 'pty-identity', description: 'what this skill is for', adopted: false, lastWrite: '2026-12-02T10:00:00.000Z' });
+  const { tree, text } = renderBody({ skills: [row], lang: 'en' });
+  const nameSpan = findMarked(tree, 'data-learn-name');
+  eq('the row prints the skill name', nameSpan?.props?.children, 'pty-identity');
+  const descriptionSpan = findMarked(tree, 'data-learn-description');
+  eq('the row prints the one-line description', descriptionSpan?.props?.children, 'what this skill is for');
+  ok('the row prints the last write, formatted', text.includes('last write 2026-12-02'),
+    { text: text.slice(0, 300) });
+  // A constant would pass a `includes('last write')` check, so this changes the input and
+  // requires the output to follow it.
+  const other = renderBody({ skills: [skillRow({ name: 'x', lastWrite: '2025-01-05T08:30:00.000Z' })], lang: 'en' });
+  ok('and it follows the row rather than being a constant', other.text.includes('2025-01-05'),
+    { text: other.text.slice(0, 300) });
+  eq('a row with no write says so instead of printing an empty date',
+    findMarked(renderBody({ skills: [skillRow({ name: 'y', lastWrite: '' })], lang: 'en' }).tree, 'data-learn-lastwrite-never') !== null
+    || JSON.stringify(renderBody({ skills: [skillRow({ name: 'y', lastWrite: '' })], lang: 'en' }).tree).includes('no write yet'), true);
+
+  // The toggle: present, keyed by the skill, reflecting the host's state, and asking for
+  // the OPPOSITE of it.
+  const onTree = renderBody({ skills: [skillRow({ name: 'pty-on', adopted: true })], lang: 'en' }).tree;
+  const offTree = renderBody({ skills: [skillRow({ name: 'pty-off', adopted: false })], lang: 'en' }).tree;
+  const onToggle = findToggle(onTree, 'pty-on');
+  const offToggle = findToggle(offTree, 'pty-off');
+  ok('the row carries an adopt toggle keyed by the skill', onToggle !== null);
+  eq('the toggle reflects an adopted skill', onToggle?.props?.checked, true);
+  eq('and an unadopted one', offToggle?.props?.checked, false);
+  eq('and it is a switch, not a bare checkbox', onToggle?.props?.role, 'switch');
+  // The wanted state is what the change WOULD be — the opposite of what the host reports.
+  // Clicking the REAL control, through a handler that records what the row asks for.
+  const clickToggle = (adopted, name) => {
+    const seen = [];
+    const { tree: oneRow } = renderBody({
+      skills: [skillRow({ name, adopted })],
+      lang: 'en',
+      handlers: { onAdopt: (n, wanted) => seen.push([n, wanted]) },
+    });
+    findToggle(oneRow, name)?.props?.onChange?.();
+    return seen.at(-1);
+  };
+  eq('clicking an adopted toggle withdraws consent', clickToggle(true, 'pty-on')?.[1], false);
+  eq('clicking an unadopted toggle grants it', clickToggle(false, 'pty-off')?.[1], true);
+  eq('and it sends the row’s own name', clickToggle(false, 'pty-named')?.[0], 'pty-named');
+}
+
+// --- L1: a skill named like a proposal id is still a skill ----------------
+// Proposals used to be encoded in the SKILL-NAME channel (`approve:<id>`), so a skill
+// literally named `approve:p1` routed its consent toggle into approveProposal('p1') — a
+// consent click becoming a write. The three actions are now three props, so the channel
+// cannot collide, and this pins that a hostile name reaches `onAdopt` untouched.
+{
+  const hostile = ['approve:p1', 'reject:p2', 'master', 'family', '__proto__', 'a'.repeat(200)];
+  for (const name of hostile) {
+    const calls = { adopt: [], approve: [], reject: [], open: [] };
+    const { tree } = renderBody({
+      skills: [skillRow({ name, adopted: false })],
+      lang: 'en',
+      handlers: {
+        onAdopt: (n, w) => calls.adopt.push([n, w]),
+        onApprove: (id) => calls.approve.push(id),
+        onReject: (id) => calls.reject.push(id),
+        onOpen: (n) => calls.open.push(n),
+      },
+    });
+    const toggle = findToggle(tree, name);
+    toggle?.props?.onChange?.();
+    eq(`a skill named ${JSON.stringify(name)} routes its toggle to adopt`, calls.adopt.length, 1);
+    eq(`and ${JSON.stringify(name)} sends its own name, unmodified`, calls.adopt[0]?.[0], name);
+    eq(`and ${JSON.stringify(name)} never becomes an approval`, calls.approve.length, 0);
+    eq(`nor a rejection`, calls.reject.length, 0);
+  }
+}
+
+
+// --- L2: the busy sentinel is a STRING, so `busy === true` was dead code -----
+// `busy` holds `'refresh'`, `adopt:<name>`, `'master'` or `'family'` while a write is in
+// flight, and `null` otherwise — never a boolean. A row that disabled itself on
+// `busy === true` therefore stayed clickable during every write, which invites a second
+// toggle on a store that takes a per-write lock. Pinned on the real control.
+{
+  const busyRow = skillRow({ name: 'pty-busy', adopted: false });
+  const busyToggle = findToggle(renderBody({ skills: [busyRow], busy: 'adopt:pty-busy', lang: 'en' }).tree, 'pty-busy');
+  eq('a row is disabled while a write is in flight', busyToggle?.props?.disabled, true);
+  const idleToggle = findToggle(renderBody({ skills: [busyRow], lang: 'en' }).tree, 'pty-busy');
+  eq('and enabled when nothing is happening', idleToggle?.props?.disabled, false);
+  // Each sentinel shape the page really sets, so a future one cannot slip through.
+  for (const sentinel of ['refresh', 'master', 'family', 'approve', 'reject', 'adopt:pty-busy']) {
+    ok(`the toggle is disabled under the ${JSON.stringify(sentinel)} sentinel`,
+      findToggle(renderBody({ skills: [busyRow], busy: sentinel, lang: 'en' }).tree, 'pty-busy')?.props?.disabled === true);
+  }
+  ok('and the master switch too',
+    markersOf(renderBody({ skills: [busyRow], busy: 'master', lang: 'en' }).tree, 'master').length === 1
+    && findMarked(renderBody({ skills: [busyRow], busy: 'master', lang: 'en' }).tree, 'data-learn-master')?.props?.disabled === true);
+}
+
+// --- L1: consent, approval and rejection are three channels ----------------
+// The page used to encode proposals inside the SKILL-NAME channel (`approve:<id>`), so a
+// skill literally named `approve:p1` sent its consent toggle to `approveProposal('p1')` — a
+// consent click performing a write. That cannot be caught from `PanelBody` alone, because
+// the collision lived in the PAGE's dispatch, so this drives the real component through a
+// hook runtime and inspects which api method a click actually reaches.
+{
+  const drive = (remoteApi) => {
+    const slots = [];
+    let cursor = 0;
+    let effects = [];
+    const React = {
+      useState(initial) {
+        const index = cursor;
+        cursor += 1;
+        if (!(index in slots)) slots[index] = typeof initial === 'function' ? initial() : initial;
+        return [slots[index], (next) => { slots[index] = typeof next === 'function' ? next(slots[index]) : next; }];
+      },
+      useEffect(fn) { effects.push(fn); },
+      useCallback(fn) { return fn; },
+      useMemo(fn) { return fn(); },
+      useRef(value) { return { current: value }; },
+    };
+    const previous = activeReact;
+    activeReact = React;
+    const render = () => {
+      cursor = 0;
+      effects = [];
+      const tree = plugin.Panel({ t: makeT2('en'), api: remoteApi });
+      for (const effect of effects) effect();
+      return tree;
+    };
+    return { render, restore: () => { activeReact = previous; } };
+  };
+
+  // A page whose api records every call, so a click's real destination is visible.
+  const recorder = () => {
+    const calls = [];
+    return {
+      calls,
+      api: {
+        async load() {
+          calls.push(['load']);
+          return {
+            skills: { kind: 'ok', payload: { skills: [{ name: 'approve:p1', adopted: false }, { name: 'reject:p2', adopted: false }] } },
+            proposals: { kind: 'ok', payload: { proposals: [] } },
+          };
+        },
+        async setAdopted(name, adopted) { calls.push(['setAdopted', name, adopted]); return { kind: 'ok', payload: { ok: true, adopted, name } }; },
+        async approve(id) { calls.push(['approveProposal', id]); return { kind: 'ok', payload: { ok: true, name: id } }; },
+        async reject(id) { calls.push(['rejectProposal', id]); return { kind: 'ok', payload: { ok: true, name: id } }; },
+      },
+    };
+  };
+
+  const { api, calls } = recorder();
+  const runtime = drive(api);
+  runtime.render();                                  // first pass: the load is in flight
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  let page = runtime.render();                       // second pass: rows exist, fresh closures
+  const adoptHandler = page.props.onAdopt;
+  const approveHandler = page.props.onApprove;
+  const rejectHandler = page.props.onReject;
+
+  ok('the page exposes a consent handler of its own', typeof adoptHandler === 'function');
+  ok('a separate approve handler', typeof approveHandler === 'function' && approveHandler !== adoptHandler);
+  ok('and a separate reject handler', typeof rejectHandler === 'function' && rejectHandler !== adoptHandler);
+  ok('so no action is encoded in the skill-name channel',
+    ![adoptHandler, approveHandler, rejectHandler].some((fn) => String(fn).includes("startsWith('approve:'") || String(fn).includes("startsWith('reject:'")),
+    { adopt: String(adoptHandler).slice(0, 200) });
+
+  // A skill LITERALLY named like a proposal id, toggled: it must be a consent write.
+  calls.length = 0;
+  adoptHandler('approve:p1', true);
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  const adoptCeiling = calls.filter((call) => call[0] !== 'load');
+  eq('toggling a skill named "approve:p1" performs exactly one consent write', adoptCeiling.length, 1);
+  eq('and it is setAdopted, not approveProposal', adoptCeiling[0]?.[0], 'setAdopted');
+  eq('with the skill’s own name', adoptCeiling[0]?.[1], 'approve:p1');
+  eq('and a real boolean', adoptCeiling[0]?.[2], true);
+
+  // The approve handler reaches the proposal, and only that.
+  calls.length = 0;
+  approveHandler('p1');
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  const approveCeiling = calls.filter((call) => call[0] !== 'load');
+  eq('approving reaches approveProposal exactly once', approveCeiling.length, 1);
+  eq('with the proposal id', approveCeiling[0]?.[0], 'approveProposal');
+  eq('and that id', approveCeiling[0]?.[1], 'p1');
+
+  calls.length = 0;
+  rejectHandler('p2');
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  const rejectCeiling = calls.filter((call) => call[0] !== 'load');
+  eq('rejecting reaches rejectProposal exactly once', rejectCeiling.length, 1);
+  eq('with the proposal id', rejectCeiling[0]?.[0], 'rejectProposal');
+  runtime.restore();
+}
+
+// --- H1, end to end: a mixed bulk through the REAL page ------------------
+// The unit assertions above pin the summary and the notice; this drives the page's own
+// bulk handler against a store that refuses the middle write, which is the scenario the
+// review named. The notice must name the refusal, not print a success count.
+{
+  const slots = [];
+  let cursor = 0;
+  let effects = [];
+  const React = {
+    useState(initial) {
+      const index = cursor; cursor += 1;
+      if (!(index in slots)) slots[index] = typeof initial === 'function' ? initial() : initial;
+      return [slots[index], (next) => { slots[index] = typeof next === 'function' ? next(slots[index]) : next; }];
+    },
+    useEffect(fn) { effects.push(fn); },
+    useCallback(fn) { return fn; }, useMemo(fn) { return fn(); }, useRef(value) { return { current: value }; },
+  };
+  const previous = activeReact;
+  activeReact = React;
+  const render = () => {
+    cursor = 0; effects = [];
+    const tree = plugin.Panel({ t: makeT2('en'), api });
+    for (const effect of effects) effect();
+    return tree;
+  };
+
+  const skills = [skillRow({ name: 'a' }), skillRow({ name: 'b' }), skillRow({ name: 'c' })];
+  const refusedName = 'b';
+  const api = {
+    async load() { return { skills: { kind: 'ok', payload: { skills } }, proposals: { kind: 'ok', payload: { proposals: [] } } }; },
+    async setAdopted(name, adopted) {
+      if (name === refusedName) return { kind: 'refused', reason: 'locked', message: 'the store lock was not acquired' };
+      return { kind: 'ok', payload: { ok: true, adopted, name } };
+    },
+  };
+  render();
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  const page = render();
+  eq('the page loaded the three skills before the bulk write', page.props.model.rows.length, 3);
+  await page.props.onMaster(true);
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  const after = render();
+  // The notice the page produced, read from the state it hands `PanelBody`.
+  const notice = after.props.view.notice;
+  ok('a mixed bulk shows a notice', notice !== null && notice !== undefined);
+  eq('and it is the partial state, not success', notice?.key, 'notice.partial');
+  // Rendered through the REAL component, so this is the sentence the owner sees.
+  const shown = expand(plugin.PanelBody({ ...after.props }));
+  const noticeElement = findMarked(shown, 'data-learn-notice');
+  ok('the notice reaches the screen', noticeElement !== null && noticeElement !== undefined);
+  const text = JSON.stringify(noticeElement);
+  ok('the notice is NOT the plain success sentence', !text.includes('Adopted every skill'), { text });
+  ok('it names the refusal reason', text.includes('locked'), { text });
+  ok('and the counts of both outcomes', /\b2\b/.test(text) && /\b1\b/.test(text), { text });
+  activeReact = previous;
+}
+
+
+// --- L3: hostile rows, not just hostile models ---------------------------
+// "Every row shape renders defensively" was only true of the shapes the MODEL emits: the
+// component read `row.proposals.length` unguarded. These pass the component rows the model
+// never produces — a null, a number, a string, a missing `proposals`, a non-array diff —
+// and require markup rather than a throw.
+{
+  const hostileRows = [
+    null,
+    undefined,
+    42,
+    'a string, not a row',
+    {},
+    { name: 'no-arrays' },
+    { name: 'null-fields', description: null, lastWrite: null, provisions: null, proposals: null },
+    { name: 'wrong-types', adopted: 'yes', pending: 'lots', archivable: 1, proposals: 'nope' },
+    { name: 'numeric-proposals', proposals: [1, 'two', null] },
+  ];
+  let threw = null;
+  let rendered = 0;
+  for (const row of hostileRows) {
+    try {
+      const tree = expand(plugin.PanelSkillRow({
+        row, t: makeT2('en'), open: true, busy: null,
+        onAdopt() {}, onApprove() {}, onReject() {}, onOpen() {},
+      }));
+      if (tree !== null && tree !== undefined) rendered += 1;
+    } catch (error) {
+      threw = { row: String(row && row.name), message: String(error && error.message) };
+    }
+  }
+  eq('every hostile row renders without throwing', threw === null ? '' : JSON.stringify(threw), '');
+  eq('and each produced markup', rendered, hostileRows.length);
+  // The same rows through the whole panel, expanded, with a proposal cut off mid-shape.
+  const { tree } = renderBody({
+    skills: hostileRows.filter((row) => row && typeof row === 'object'),
+    proposals: [{ id: 'p-hostile', name: 'x', diff: { not: 'a string' }, status: 7, evidence: 'not-an-array' }],
+    view: { open: 'x' },
+    lang: 'en',
+  });
+  ok('a proposal with a non-string diff renders without throwing', tree !== null && tree !== undefined);
+}
+
 
 // 9. the filters
 {
@@ -1385,9 +1842,10 @@ const PANEL_COPY_KEYS = [
   'detail.rejected', 'detail.rejectedWith', 'detail.targetUnadopted',
   'bulk.label', 'bulk.placeholder', 'bulk.apply', 'bulk.hint', 'bulk.hintEmpty',
   'empty.loading', 'empty.noSkills', 'empty.filtered',
-  'error.load', 'error.transport', 'error.refused', 'error.proposals',
+  'error.transport', 'error.refused', 'error.proposals',
   'notice.adopted', 'notice.unadopted', 'notice.approved', 'notice.rejected',
-  'notice.family', 'notice.masterOn', 'notice.masterOff', 'notice.masterNoop', 'notice.refused', 'notice.transport',
+  'notice.family', 'notice.masterOn', 'notice.masterOff', 'notice.masterNoop', 'notice.partial',
+  'notice.partialNone', 'notice.transportReason', 'notice.refused', 'notice.transport',
 ];
 eq('the panel dictionary covers the same keys in both languages',
   Object.keys(plugin.DICTS.zh).sort().join(','), Object.keys(plugin.DICTS.en).sort().join(','));
